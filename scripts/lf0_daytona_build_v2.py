@@ -839,6 +839,42 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _hf_download_file(hf_repo: str, remote_rel: str, dst_path: Path, check: bool = True) -> bool:
+    try:
+        from huggingface_hub import hf_hub_download
+
+        tok = os.environ.get("HF_TOKEN") or None
+        local = hf_hub_download(repo_id=hf_repo, filename=remote_rel, repo_type="dataset", token=tok)
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        dst_path.write_bytes(Path(local).read_bytes())
+        return True
+    except Exception as exc:
+        if check:
+            raise RuntimeError(f"HF download failed for {hf_repo}/{remote_rel}: {exc}") from exc
+        return False
+
+
+def _hf_upload_file(hf_repo: str, local_path: Path, remote_rel: str, commit_msg: str) -> None:
+    from huggingface_hub import HfApi
+
+    tok = os.environ.get("HF_TOKEN") or None
+    api = HfApi(token=tok)
+    for attempt in range(1, 4):
+        try:
+            api.upload_file(
+                path_or_fileobj=str(local_path),
+                path_in_repo=remote_rel,
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=commit_msg,
+            )
+            return
+        except Exception as exc:
+            print(f"[WARN] HF upload attempt {attempt} failed for {remote_rel}: {str(exc)[:220]}", flush=True)
+            time.sleep(3 * attempt)
+    raise RuntimeError(f"HF upload failed after 3 attempts: {hf_repo}/{remote_rel}")
+
+
 def _load_tokenizer(work_dir: Path, args: argparse.Namespace):
     if args.smoke_test:
         tok_local = work_dir / "tokenizer.json"
@@ -857,10 +893,14 @@ def _load_tokenizer(work_dir: Path, args: argparse.Namespace):
 
     tok_local = work_dir / "tokenizer.json"
     if not tok_local.is_file():
-        if args.no_upload:
+        if args.hf_repo:
+            print(f"Pulling tokenizer.json from HF dataset {args.hf_repo}...", flush=True)
+            _hf_download_file(args.hf_repo, "tokenizer.json", tok_local, check=True)
+        elif args.no_upload:
             raise FileNotFoundError(f"Missing {tok_local} (place tokenizer.json in --work-dir with --no-upload)")
-        print(f"Pulling {args.remote_v1_dir}/tokenizer.json from Modal {args.modal_volume}...", flush=True)
-        _modal_get(args.modal_volume, f"{args.remote_v1_dir}/tokenizer.json", work_dir, check=True)
+        else:
+            print(f"Pulling {args.remote_v1_dir}/tokenizer.json from Modal {args.modal_volume}...", flush=True)
+            _modal_get(args.modal_volume, f"{args.remote_v1_dir}/tokenizer.json", work_dir, check=True)
     tok = Tokenizer.from_file(str(tok_local))
     assert tok.get_vocab_size() == VOCAB_SIZE, f"Expected vocab_size={VOCAB_SIZE}, got {tok.get_vocab_size()}"
     eos_id = tok.token_to_id("<eos>")
@@ -1066,16 +1106,23 @@ def _write_and_publish_shard(
     n_docs = int(doc_arr.size)
     remote_bin = f"{remote_stage_dir}/train/{bin_name}"
     remote_idx = f"{remote_stage_dir}/train/{idx_name}"
+    hf_stage = f"{args.hf_prefix.strip('/')}/{args.split}" if args.hf_repo else ""
+    hf_bin = f"{hf_stage}/train/{bin_name}" if args.hf_repo else ""
+    hf_idx = f"{hf_stage}/train/{idx_name}" if args.hf_repo else ""
 
     # Transactional publication: upload .bin + .docidx FIRST, update manifest ONLY after upload succeeds.
-    if not args.no_upload and not args.smoke_test:
+    if args.hf_repo and not args.smoke_test:
+        print(f"Uploading HF {args.hf_repo}/{hf_bin} ({n_tok:,} tok, {bin_path.stat().st_size / (1024*1024):.1f} MiB)...", flush=True)
+        _hf_upload_file(args.hf_repo, bin_path, hf_bin, f"Add {args.split} {bin_name} ({source_name}, {n_tok} tok)")
+        _hf_upload_file(args.hf_repo, idx_path, hf_idx, f"Add {args.split} {idx_name}")
+    elif not args.no_upload and not args.smoke_test:
         print(f"Uploading {remote_bin} ({n_tok:,} tok, {bin_path.stat().st_size / (1024*1024):.1f} MiB)...", flush=True)
         _modal_put(args.modal_volume, bin_path, remote_bin)
         _modal_put(args.modal_volume, idx_path, remote_idx)
 
     entry = {
-        "path": f"/vol{remote_bin}",
-        "docidx_path": f"/vol{remote_idx}",
+        "path": (f"hf://{args.hf_repo}/{hf_bin}" if args.hf_repo else f"/vol{remote_bin}"),
+        "docidx_path": (f"hf://{args.hf_repo}/{hf_idx}" if args.hf_repo else f"/vol{remote_idx}"),
         "tokens": n_tok,
         "docs": n_docs,
         "sha256": bin_sha,
@@ -1096,7 +1143,12 @@ def _write_and_publish_shard(
 
     bloom.save(bloom_path)
 
-    if not args.no_upload and not args.smoke_test:
+    if args.hf_repo and not args.smoke_test:
+        _hf_upload_file(args.hf_repo, man_path, f"{hf_stage}/manifest.json", f"Update {args.split} manifest (shard {shard_idx:04d})")
+        _hf_upload_file(args.hf_repo, resume_path, f"{hf_stage}/resume_state.json", f"Update {args.split} resume state (shard {shard_idx:04d})")
+        bin_path.unlink(missing_ok=True)
+        idx_path.unlink(missing_ok=True)
+    elif not args.no_upload and not args.smoke_test:
         _modal_put(args.modal_volume, man_path, f"{remote_stage_dir}/manifest.json")
         _modal_put(args.modal_volume, resume_path, f"{remote_stage_dir}/resume_state.json")
         bin_path.unlink(missing_ok=True)
@@ -1206,6 +1258,8 @@ def main() -> int:
     parser.add_argument("--target-tokens", type=int, default=None)
     parser.add_argument("--shard-tokens", type=int, default=DEFAULT_SHARD_TOKENS)
     parser.add_argument("--modal-volume", type=str, default="loopforge-vol")
+    parser.add_argument("--hf-repo", type=str, default=None, help="Optional private HF dataset repo for direct shard publishing")
+    parser.add_argument("--hf-prefix", type=str, default="v2")
     parser.add_argument("--remote-v1-dir", type=str, default="/lf0_data/v1")
     parser.add_argument("--remote-v2-dir", type=str, default="/lf0_data/v2")
     parser.add_argument("--v1-dir", type=Path, default=None, help="Optional local v1 shard dir for cross-v1 dedup preload")
@@ -1243,7 +1297,13 @@ def main() -> int:
 
     man_path = stage_dir / "manifest.json"
     res_path = stage_dir / "resume_state.json"
-    if not args.no_upload:
+    hf_stage = f"{args.hf_prefix.strip('/')}/{args.split}" if args.hf_repo else ""
+    if args.hf_repo:
+        if not man_path.is_file():
+            _hf_download_file(args.hf_repo, f"{hf_stage}/manifest.json", man_path, check=False)
+        if not res_path.is_file():
+            _hf_download_file(args.hf_repo, f"{hf_stage}/resume_state.json", res_path, check=False)
+    elif not args.no_upload:
         if not man_path.is_file():
             _modal_get(args.modal_volume, f"{remote_stage_dir}/manifest.json", stage_dir, check=False)
         if not res_path.is_file():
@@ -1393,7 +1453,9 @@ def main() -> int:
     }
     qpath = stage_dir / "quality_report.json"
     qpath.write_text(json.dumps(qrep, indent=2), encoding="utf-8")
-    if not args.no_upload:
+    if args.hf_repo:
+        _hf_upload_file(args.hf_repo, qpath, f"{hf_stage}/quality_report.json", f"Upload {args.split} quality report")
+    elif not args.no_upload:
         _modal_put(args.modal_volume, qpath, f"{remote_stage_dir}/quality_report.json")
     print(json.dumps(qrep, indent=2), flush=True)
 
