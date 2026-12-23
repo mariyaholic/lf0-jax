@@ -22,6 +22,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+
+_SESSION_ID = f"ses_{uuid.uuid4().hex}"
 
 # Off-peak / peak reference rates for deepseek-v4.1-flash (USD per 1M tokens)
 OFFPEAK_IN_USD_PER_M = 0.15
@@ -286,10 +289,12 @@ def _call_chat_completions(
         "max_tokens": max_tokens,
         "temperature": 0.7,
         "stream": False,
+        "thinking": {"type": "disabled"},
     }
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "lf0-deepseek-synth/1.0",
+        "User-Agent": "opencode/1.0",
+        "x-opencode-session": _SESSION_ID,
     }
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -540,7 +545,7 @@ def main() -> int:
     p.add_argument("--no-fallback-free", dest="fallback_free", action="store_false")
     p.add_argument("--go-probe-minutes", type=float, default=30.0)
     p.add_argument("--concurrency", type=int, default=8)
-    p.add_argument("--max-tokens", type=int, default=512)
+    p.add_argument("--max-tokens", type=int, default=768)
     p.add_argument("--target-tokens", type=int, default=50_000_000)
     p.add_argument("--max-usd", type=float, default=0.0, help="0 = no USD stop (subscription/free mode)")
     p.add_argument("--seed-limit", type=int, default=120_000)
@@ -633,6 +638,8 @@ def main() -> int:
                     sleep_s = max(retry_after, min(60.0, (2.0 ** attempt) + random.random()))
                     time.sleep(sleep_s)
                     continue
+                if exc.code == 400 and "thinking" in body.lower():
+                    raise
                 raise
             except Exception:
                 if is_probe:
