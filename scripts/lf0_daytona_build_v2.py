@@ -1012,7 +1012,7 @@ def _build_source_plan(args: argparse.Namespace) -> list[dict]:
                 s["weight"] = 0.12
             new_base.append(s)
         base = new_base
-    if args.split == "decay" and args.deepseek_jsonl is not None:
+    if args.deepseek_jsonl is not None:
         share = max(0.0, min(0.25, float(args.deepseek_share)))
         scale = 1.0 - share
         for s in base:
