@@ -49,6 +49,7 @@ def run_base_eval(
     import json
     import math
     import pickle
+    import random
     import time
 
     from datasets import load_dataset
@@ -64,7 +65,7 @@ def run_base_eval(
     t0 = time.perf_counter()
     data_dir = Path("/vol/lf0_data/v1")
     run_dir = Path("/vol/lf0_runs") / run_id
-    refs_cache = Path("/vol/lf0_runs/base_eval_refs_v1.json")
+    refs_cache = Path("/vol/lf0_runs/base_eval_refs_v2.json")
     manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
     lf_tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
 
@@ -103,15 +104,18 @@ def run_base_eval(
 
     sciq_ds = load_dataset("allenai/sciq", split=f"test[:{max_items}]")
     sciq_items = []
-    for row in sciq_ds:
+    for idx_sq, row in enumerate(sciq_ds):
         ctx = f"Question: {row['question']}\nAnswer:"
-        choices = [
-            " " + row["correct_answer"].strip(),
-            " " + row["distractor1"].strip(),
-            " " + row["distractor2"].strip(),
-            " " + row["distractor3"].strip(),
+        labeled = [
+            (" " + row["correct_answer"].strip(), True),
+            (" " + row["distractor1"].strip(), False),
+            (" " + row["distractor2"].strip(), False),
+            (" " + row["distractor3"].strip(), False),
         ]
-        sciq_items.append((ctx, choices, 0))
+        random.Random(42 + idx_sq).shuffle(labeled)
+        choices = [t for t, _ in labeled]
+        gold_sq = next(i for i, (_, is_g) in enumerate(labeled) if is_g)
+        sciq_items.append((ctx, choices, gold_sq))
 
     wg_ds = load_dataset("allenai/winogrande", "winogrande_xl", split=f"validation[:{max_items}]")
     wg_items = []
@@ -217,13 +221,47 @@ def run_base_eval(
         lf0_wt_ppl = {f"d{d+1}": round(math.exp(min(20.0, float(-np.sum(wt_lp[d]) / max(1, wt_n_toks)))), 2) for d in range(cfg.loops)}
         print(f"[lf0 WT103] BPB={lf0_wt_bpb} PPL={lf0_wt_ppl}", flush=True)
 
+        def _exact_mcnemar_p(n01: int, n10: int) -> float:
+            n = n01 + n10
+            if n == 0:
+                return 1.0
+            k = min(n01, n10)
+            tail = sum(math.comb(n, i) for i in range(k + 1)) * (0.5 ** n)
+            return round(min(1.0, 2.0 * tail), 6)
+
+        def _paired_depth_stats(
+            correct_d1: list[bool],
+            correct_d4: list[bool],
+            margins_d1: list[float] | None = None,
+            margins_d4: list[float] | None = None,
+            ties_d4: int = 0,
+        ) -> dict:
+            n = max(1, len(correct_d1))
+            n01 = sum(1 for a, b in zip(correct_d1, correct_d4) if (not a) and b)
+            n10 = sum(1 for a, b in zip(correct_d1, correct_d4) if a and (not b))
+            out = {
+                "wrong_to_right": n01,
+                "right_to_wrong": n10,
+                "net_gain_pp": round(100.0 * (n01 - n10) / n, 2),
+                "mcnemar_p": _exact_mcnemar_p(n01, n10),
+                "tie_count_d4": ties_d4,
+            }
+            if margins_d1 is not None and margins_d4 is not None:
+                m1 = float(np.mean(margins_d1))
+                m4 = float(np.mean(margins_d4))
+                out["mean_margin_d1"] = round(m1, 5)
+                out["mean_margin_d4"] = round(m4, 5)
+                out["margin_gain_d4_minus_d1"] = round(m4 - m1, 5)
+            return out
+
         lam_pairs = [(lf_tok.encode(c).ids, lf_tok.encode(t).ids) for c, t in lambada_items]
         lam_lp, lam_ex = score_lf0_pairs(lam_pairs)
         lf0_lam_acc = {f"d{d+1}": round(float(np.mean(lam_ex[d])) * 100.0, 2) for d in range(cfg.loops)}
         lf0_lam_ppl = {f"d{d+1}": round(math.exp(min(20.0, float(-np.mean(lam_lp[d])))), 2) for d in range(cfg.loops)}
-        print(f"[lf0 LAMBADA] acc%={lf0_lam_acc} word_ppl={lf0_lam_ppl}", flush=True)
+        lf0_lam_paired = _paired_depth_stats([bool(x) for x in lam_ex[0]], [bool(x) for x in lam_ex[-1]])
+        print(f"[lf0 LAMBADA] acc%={lf0_lam_acc} word_ppl={lf0_lam_ppl} paired={lf0_lam_paired}", flush=True)
 
-        def eval_lf0_mc(items, name: str) -> dict:
+        def eval_lf0_mc(items, name: str) -> tuple[dict, dict]:
             pairs = []
             char_lens = []
             offsets = []
@@ -236,19 +274,38 @@ def run_base_eval(
             lp, _ = score_lf0_pairs(pairs)
             norm_lp = lp / np.asarray(char_lens, dtype=np.float64)[None, :]
             acc = {}
+            corr_by_d: list[list[bool]] = []
+            marg_by_d: list[list[float]] = []
+            ties_d4 = 0
             for d in range(cfg.loops):
                 hits = 0
+                c_list: list[bool] = []
+                m_list: list[float] = []
                 for idx, (_, _, gold) in enumerate(items):
                     st, cnt = offsets[idx]
-                    if int(np.argmax(norm_lp[d, st : st + cnt])) == gold:
-                        hits += 1
+                    sc = norm_lp[d, st : st + cnt]
+                    best_i = int(np.argmax(sc))
+                    is_ok = (best_i == gold)
+                    hits += int(is_ok)
+                    c_list.append(is_ok)
+                    if cnt > 1:
+                        gold_sc = float(sc[gold])
+                        dist_sc = max(float(sc[j]) for j in range(cnt) if j != gold)
+                        m_list.append(gold_sc - dist_sc)
+                    if d == cfg.loops - 1 and cnt > 1 and int(np.sum(sc == sc[best_i])) > 1:
+                        ties_d4 += 1
                 acc[f"d{d+1}"] = round(hits / len(items) * 100.0, 2)
-            print(f"[lf0 {name}] acc_norm%={acc}", flush=True)
-            return acc
+                corr_by_d.append(c_list)
+                marg_by_d.append(m_list)
+            paired = _paired_depth_stats(
+                corr_by_d[0], corr_by_d[-1], marg_by_d[0], marg_by_d[-1], ties_d4=ties_d4
+            )
+            print(f"[lf0 {name}] acc_norm%={acc} paired={paired}", flush=True)
+            return acc, paired
 
-        lf0_hs = eval_lf0_mc(hs_items, "HellaSwag")
-        lf0_arc = eval_lf0_mc(arc_items, "ARC-Easy")
-        lf0_sciq = eval_lf0_mc(sciq_items, "SciQ")
+        lf0_hs, lf0_hs_paired = eval_lf0_mc(hs_items, "HellaSwag")
+        lf0_arc, lf0_arc_paired = eval_lf0_mc(arc_items, "ARC-Easy")
+        lf0_sciq, lf0_sciq_paired = eval_lf0_mc(sciq_items, "SciQ")
 
         wg_pairs = []
         for prefixes, suffix, _ in wg_items:
@@ -257,13 +314,28 @@ def run_base_eval(
                 wg_pairs.append((lf_tok.encode(pre).ids, suf_ids))
         wg_lp, _ = score_lf0_pairs(wg_pairs)
         lf0_wg = {}
+        wg_corr: list[list[bool]] = []
+        wg_marg: list[list[float]] = []
+        wg_ties_d4 = 0
         for d in range(cfg.loops):
-            hits = sum(
-                1 for i, (_, _, gold) in enumerate(wg_items)
-                if int(np.argmax(wg_lp[d, 2 * i : 2 * i + 2])) == gold
-            )
+            hits = 0
+            c_list = []
+            m_list = []
+            for i, (_, _, gold) in enumerate(wg_items):
+                sc = wg_lp[d, 2 * i : 2 * i + 2]
+                ok = int(np.argmax(sc)) == gold
+                hits += int(ok)
+                c_list.append(ok)
+                m_list.append(float(sc[gold] - sc[1 - gold]))
+                if d == cfg.loops - 1 and float(sc[0]) == float(sc[1]):
+                    wg_ties_d4 += 1
             lf0_wg[f"d{d+1}"] = round(hits / len(wg_items) * 100.0, 2)
-        print(f"[lf0 WinoGrande] acc%={lf0_wg}", flush=True)
+            wg_corr.append(c_list)
+            wg_marg.append(m_list)
+        lf0_wg_paired = _paired_depth_stats(
+            wg_corr[0], wg_corr[-1], wg_marg[0], wg_marg[-1], ties_d4=wg_ties_d4
+        )
+        print(f"[lf0 WinoGrande] acc%={lf0_wg} paired={lf0_wg_paired}", flush=True)
 
         lf0_results = {
             "anchor_tag": anchor_tag,
@@ -282,6 +354,13 @@ def run_base_eval(
             "arc_easy_acc": lf0_arc,
             "sciq_acc": lf0_sciq,
             "winogrande_acc": lf0_wg,
+            "paired_d4_vs_d1": {
+                "lambada": lf0_lam_paired,
+                "hellaswag": lf0_hs_paired,
+                "arc_easy": lf0_arc_paired,
+                "sciq": lf0_sciq_paired,
+                "winogrande": lf0_wg_paired,
+            },
         }
 
         del params, buffers, blob
@@ -296,7 +375,8 @@ def run_base_eval(
 
     if eval_refs:
         for model_id in ("EleutherAI/pythia-70m", "openai-community/gpt2", "Qwen/Qwen3.5-0.8B-Base"):
-            if model_id in refs:
+            ref_key = f"{model_id}::n={max_items}::seq={SEQ_PAD}::sciq_shuf=42"
+            if ref_key in refs:
                 continue
             print(f"Evaluating reference baseline: {model_id}...", flush=True)
             pt_tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
@@ -393,7 +473,11 @@ def run_base_eval(
             wg_lp_r, _ = score_pt_pairs(wg_ps)
             ref_wg = round(sum(1 for i, (_, _, g) in enumerate(wg_items) if int(np.argmax(wg_lp_r[2 * i : 2 * i + 2])) == g) / len(wg_items) * 100.0, 2)
 
-            refs[model_id] = {
+            refs[ref_key] = {
+                "model_id": model_id,
+                "max_items": max_items,
+                "seq_pad": SEQ_PAD,
+                "sciq_shuffle_seed": 42,
                 "wikitext103_bpb": ref_bpb,
                 "lambada_acc": ref_lam_acc,
                 "lambada_word_ppl": ref_lam_ppl,
@@ -402,7 +486,7 @@ def run_base_eval(
                 "sciq_acc": ref_sciq,
                 "winogrande_acc": ref_wg,
             }
-            print(f"[REF {model_id}] {refs[model_id]}", flush=True)
+            print(f"[REF {ref_key}] {refs[ref_key]}", flush=True)
             del pt_mod
             torch.cuda.empty_cache()
             gc.collect()

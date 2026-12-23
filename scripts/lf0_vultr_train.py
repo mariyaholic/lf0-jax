@@ -53,7 +53,7 @@ STAGE_PRESETS = {
     },
     "grow1c_train": {
         "model_size": "1C",
-        "corpus": "v2",
+        "corpus": "v2_plateau",
         "seq_len": 2048,
         "lr_start": 1.5e-4,
         "lr_end": 1.5e-4,
@@ -67,7 +67,7 @@ STAGE_PRESETS = {
     },
     "grow1c_decay": {
         "model_size": "1C",
-        "corpus": "v2",
+        "corpus": "v2_decay",
         "seq_len": 2048,
         "lr_start": 1.5e-4,
         "lr_end": 1.5e-5,
@@ -81,7 +81,7 @@ STAGE_PRESETS = {
     },
     "grow1a_train": {
         "model_size": "1A",
-        "corpus": "v2",
+        "corpus": "v2_plateau",
         "seq_len": 2048,
         "lr_start": 1e-4,
         "lr_end": 1e-4,
@@ -95,7 +95,7 @@ STAGE_PRESETS = {
     },
     "grow1a_decay": {
         "model_size": "1A",
-        "corpus": "v2",
+        "corpus": "v2_decay",
         "seq_len": 2048,
         "lr_start": 1e-4,
         "lr_end": 1e-5,
@@ -185,7 +185,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--model-size", choices=("1C", "1A"), default="1C")
     p.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     p.add_argument("--stage", choices=tuple(STAGE_PRESETS.keys()), default="grow1c_pilot")
-    p.add_argument("--corpus", choices=("v1", "v2", "v1+v2"), default=None)
+    p.add_argument("--corpus", choices=("v1", "v2_plateau", "v2_decay", "v2", "v1+v2"), default=None)
     p.add_argument("--seed-tag", type=str, default=None)
     p.add_argument("--grow-from-tag", type=str, default=None)
     p.add_argument("--modal-volume", type=str, default="loopforge-vol")
@@ -397,25 +397,48 @@ def _pull_corpus(
                 train_paths.append(dst)
                 train_tokens.append(int(sh["tokens"]))
 
-    if corpus_mode in {"v2", "v1+v2"}:
-        v2_man_path = v2_dir / "manifest.json"
-        if not v2_man_path.is_file():
-            if no_sync:
-                raise FileNotFoundError(f"Missing {v2_man_path}")
-            _modal_get(volume, "/lf0_data/v2/manifest.json", v2_dir, check=True)
-        v2_man = json.loads(v2_man_path.read_text(encoding="utf-8"))
-        for sh in v2_man["splits"]["v2_train"]["shards"]:
+    if corpus_mode in {"v2", "v2_plateau", "v2_decay", "v1+v2"}:
+        if corpus_mode == "v2_decay":
+            remote_cands = [("/lf0_data/v2/decay", v2_dir / "decay")]
+        elif corpus_mode == "v2_plateau":
+            remote_cands = [("/lf0_data/v2/plateau", v2_dir / "plateau"), ("/lf0_data/v2", v2_dir)]
+        else:
+            remote_cands = [("/lf0_data/v2/plateau", v2_dir / "plateau"), ("/lf0_data/v2", v2_dir)]
+
+        v2_remote_root = None
+        v2_local_root = None
+        for r_root, l_root in remote_cands:
+            mp = l_root / "manifest.json"
+            if mp.is_file():
+                v2_remote_root, v2_local_root = r_root, l_root
+                break
+            if not no_sync and _modal_get(volume, f"{r_root}/manifest.json", l_root, check=False):
+                v2_remote_root, v2_local_root = r_root, l_root
+                break
+        if v2_remote_root is None or v2_local_root is None:
+            raise FileNotFoundError(f"Could not find v2 manifest for corpus={corpus_mode}")
+
+        v2_man = json.loads((v2_local_root / "manifest.json").read_text(encoding="utf-8"))
+        splits_map = v2_man.get("splits", {})
+        split_key = next(
+            (k for k in ("v2_plateau_train", "v2_decay_train", "v2_train") if k in splits_map),
+            None,
+        )
+        if split_key is None:
+            raise KeyError(f"No recognized v2 train split in {v2_local_root / 'manifest.json'}: {list(splits_map.keys())}")
+        prefix = f"/vol{v2_remote_root}/"
+        for sh in splits_map[split_key]["shards"]:
             sha = sh.get("sha256", sh["path"])
             if sha in seen_sha:
                 continue
             seen_sha.add(sha)
-            rel = sh["path"].replace("/vol/lf0_data/v2/", "")
-            dst = v2_dir / rel
+            rel = sh["path"].replace(prefix, "").replace("/vol/lf0_data/v2/", "")
+            dst = v2_local_root / rel
             if not dst.is_file():
                 if no_sync:
                     raise FileNotFoundError(f"Missing v2 shard {dst}")
-                print(f"Pulling v2 train shard {rel}...", flush=True)
-                _modal_get(volume, f"/lf0_data/v2/{rel}", dst.parent, check=True)
+                print(f"Pulling v2 train shard {v2_remote_root}/{rel}...", flush=True)
+                _modal_get(volume, f"{v2_remote_root}/{rel}", dst.parent, check=True)
             train_paths.append(dst)
             train_tokens.append(int(sh["tokens"]))
 
