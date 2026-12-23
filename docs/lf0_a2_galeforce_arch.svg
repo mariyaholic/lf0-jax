@@ -1,0 +1,132 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1560" height="880" viewBox="0 0 1560 880" role="img" aria-labelledby="title desc">
+<title id="title">lf0 A2-GALEFORCE architecture</title><desc id="desc">Read each panel from bottom to top. Four recurrent blocks share weights across four passes. The center and right panels expand the attention and feed-forward sublayers of one core block.</desc>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4L0 8Z" fill="#475569"/></marker></defs>
+<style>text{font-family:Inter,'Segoe UI',Arial,sans-serif;fill:#18283d;text-anchor:middle}.wire{fill:none;stroke:#475569;stroke-width:1.65;stroke-linejoin:round}.zoom{fill:none;stroke:#94a3b8;stroke-width:1.4;stroke-dasharray:4 4}</style>
+<rect width="1560" height="880" fill="#ffffff"/>
+<text x="780" y="43" font-size="32" font-weight="650">A2-GALEFORCE architecture</text>
+<text x="780" y="77" font-size="17" font-weight="400">lf0 A2-GALEFORCE  |  52.6M Stored Params  |  20 Effective Layers  |  T = 1024 → 2048 → 4096  |  100.4 MiB f16 .lfbin</text>
+<path class="wire" d="M28 100H1532"/>
+<rect x="24" y="120" width="464" height="710" rx="7" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="256" y="156" font-size="23" font-weight="650">Macro stack</text>
+<text x="256" y="182" font-size="15" font-weight="400">Four exits share one decoder</text>
+<rect x="520" y="120" width="484" height="710" rx="7" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="762" y="156" font-size="23" font-weight="650">GALE hybrid attention</text>
+<text x="762" y="182" font-size="15" font-weight="400">Core block · 8 heads · 64 channels per head</text>
+<rect x="1036" y="120" width="500" height="710" rx="7" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5"/>
+<text x="1286" y="156" font-size="23" font-weight="650">Persona-modulated SwiGLU</text>
+<text x="1286" y="182" font-size="15" font-weight="400">Core block · 1536 intermediate channels</text>
+<rect x="43" y="428" width="425" height="178" rx="7" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6 5"/>
+<path class="zoom" d="M468 509H520"/>
+<path class="zoom" d="M1004 509H1036"/>
+<path class="wire" d="M196 762V740" marker-end="url(#a)"/>
+<path class="wire" d="M196 694V674" marker-end="url(#a)"/>
+<path class="wire" d="M196 628V580" marker-end="url(#a)"/>
+<path class="wire" d="M196 537V517" marker-end="url(#a)"/>
+<path class="wire" d="M196 458V408" marker-end="url(#a)"/>
+<path class="wire" d="M196 354V330" marker-end="url(#a)"/>
+<path class="wire" d="M196 258V236" marker-end="url(#a)"/>
+<rect x="73" y="762" width="246" height="48" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="196" y="791" font-size="16" font-weight="600">Input tokens   [B, T]</text>
+<rect x="61" y="694" width="270" height="46" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="196" y="722" font-size="16" font-weight="600">Embedding   [24576 × 512]</text>
+<rect x="61" y="628" width="270" height="46" rx="7" fill="#e8f1fd" stroke="#3b82f6" stroke-width="1.5"/>
+<text x="196" y="656" font-size="16" font-weight="600">Prelude × 2</text>
+<rect x="67" y="537" width="258" height="43" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="196" y="563.5" font-size="16" font-weight="600">Add step_embedding[k]   [512]</text>
+<rect x="67" y="458" width="258" height="59" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="196" y="482" font-size="16" font-weight="600">4 GALE blocks × 4 passes</text>
+<text x="196" y="503" font-size="14" font-weight="400">16 effective layers</text>
+<path class="wire" d="M196 445H53V558H66" marker-end="url(#a)"/>
+<text x="228" y="598" font-size="13" font-weight="400">Carry x, per-block traces and entropy</text>
+<path class="wire" d="M196 445H396V456" marker-end="url(#a)"/>
+<rect x="337" y="456" width="121" height="75" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="397.5" y="477.5" font-size="16" font-weight="600">Competence</text>
+<text x="397.5" y="498.5" font-size="14" font-weight="400">k = 0 · 512 → 1</text>
+<text x="397.5" y="519.5" font-size="14" font-weight="400">prompt end</text>
+<rect x="61" y="354" width="270" height="54" rx="7" fill="#e8f1fd" stroke="#3b82f6" stroke-width="1.5"/>
+<text x="196" y="375.5" font-size="16" font-weight="600">Shared coda × 2</text>
+<text x="196" y="396.5" font-size="14" font-weight="400">Each exit k = 0, 1, 2, 3</text>
+<rect x="61" y="258" width="270" height="72" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="196" y="288.5" font-size="16" font-weight="600">Final RMSNorm + untied LM head</text>
+<text x="196" y="309.5" font-size="14" font-weight="400">Logits   [4, B, T, 24576]</text>
+<rect x="46" y="198" width="402" height="38" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="247" y="222" font-size="16" font-weight="600">Train: S1+ trajectory loss   /   Infer: adaptive exit</text>
+<path class="wire" d="M755 764V728" marker-end="url(#a)"/>
+<path class="wire" d="M755 674V637H654V609" marker-end="url(#a)"/>
+<path class="wire" d="M755 637H877V609" marker-end="url(#a)"/>
+<path class="wire" d="M625 786H535V227H739" marker-end="url(#a)"/>
+<rect x="625" y="764" width="260" height="45" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="755" y="791.5" font-size="16" font-weight="600">Block input x   [B, T, 512]</text>
+<rect x="645" y="674" width="220" height="54" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="755" y="695.5" font-size="16" font-weight="600">RMSNorm</text>
+<text x="755" y="716.5" font-size="14" font-weight="400">Normalized input u</text>
+<rect x="552" y="458" width="204" height="151" rx="7" fill="#e8f1fd" stroke="#3b82f6" stroke-width="1.5"/>
+<text x="654" y="496.5" font-size="16" font-weight="600">6 fast heads · 384d</text>
+<text x="654" y="517.5" font-size="14" font-weight="400">Q, K, V   [B, 6, T, 64]</text>
+<text x="654" y="538.5" font-size="14" font-weight="400">RoPE on Q and K</text>
+<text x="654" y="559.5" font-size="14" font-weight="400">Causal SDPA</text>
+<text x="654" y="580.5" font-size="14" font-weight="400">FlashAttn on eligible GPUs</text>
+<rect x="770" y="458" width="214" height="151" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="877" y="496.5" font-size="16" font-weight="600">2 laggard heads · 128d</text>
+<text x="877" y="517.5" font-size="14" font-weight="400">Initialize trace r₀ = u</text>
+<text x="877" y="538.5" font-size="14" font-weight="400">α = sigmoid(γ(Hprev − 1.0))</text>
+<text x="877" y="559.5" font-size="14" font-weight="400">r = (1 − α) rprev + αu</text>
+<text x="877" y="580.5" font-size="14" font-weight="400">r   [2, B, T, 512]</text>
+<path class="wire" d="M654 458V398" marker-end="url(#a)"/>
+<path class="wire" d="M877 458V422" marker-end="url(#a)"/>
+<rect x="555" y="348" width="198" height="50" rx="7" fill="#e8f1fd" stroke="#3b82f6" stroke-width="1.5"/>
+<text x="654" y="378" font-size="16" font-weight="600">Project 384 → 512</text>
+<rect x="770" y="312" width="214" height="110" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="877" y="340.5" font-size="16" font-weight="600">RoPE on Q and K</text>
+<text x="877" y="361.5" font-size="14" font-weight="400">Q, K, V   [B, 2, T, 64]</text>
+<text x="877" y="382.5" font-size="14" font-weight="400">Single-pass SDPA + entropy</text>
+<text x="877" y="403.5" font-size="14" font-weight="400">Project 128 → 512</text>
+<path class="wire" d="M654 348V278H741" marker-end="url(#a)"/>
+<path class="wire" d="M877 312V278H769" marker-end="url(#a)"/>
+<circle cx="755" cy="278" r="14" fill="#fff" stroke="#475569" stroke-width="1.6"/><path class="wire" d="M748 278h14 M755 271v14"/>
+<path class="wire" d="M755 264V242" marker-end="url(#a)"/>
+<circle cx="755" cy="227" r="14" fill="#fff" stroke="#475569" stroke-width="1.6"/><path class="wire" d="M748 227h14 M755 220v14"/>
+<text x="870" y="232" font-size="16" font-weight="600">h   [B, T, 512]</text>
+<text x="764" y="854" font-size="14" font-weight="400">Hprev is the previous pass’s entropy [B, 2, T].</text>
+<path class="wire" d="M1190 765V731" marker-end="url(#a)"/>
+<path class="wire" d="M1190 678V648" marker-end="url(#a)"/>
+<path class="wire" d="M1190 571V531" marker-end="url(#a)"/>
+<path class="wire" d="M1190 479V422" marker-end="url(#a)"/>
+<path class="wire" d="M1190 366V291" marker-end="url(#a)"/>
+<path class="wire" d="M1080 787H1052V276H1175" marker-end="url(#a)"/>
+<rect x="1080" y="765" width="220" height="45" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="1190" y="792.5" font-size="16" font-weight="600">Attention output h</text>
+<rect x="1080" y="678" width="220" height="53" rx="7" fill="#e6f9ed" stroke="#16a34a" stroke-width="1.5"/>
+<text x="1190" y="709.5" font-size="16" font-weight="600">RMSNorm</text>
+<rect x="1068" y="571" width="244" height="77" rx="7" fill="#fff1e0" stroke="#ea580c" stroke-width="1.5"/>
+<text x="1190" y="593.5" font-size="16" font-weight="600">Fused gate/up   512 → 3072</text>
+<text x="1190" y="614.5" font-size="14" font-weight="400">Split into two 1536d vectors</text>
+<text x="1190" y="635.5" font-size="14" font-weight="400">a = SiLU(gate) ⊙ up</text>
+<rect x="1068" y="479" width="244" height="52" rx="7" fill="#fff1e0" stroke="#ea580c" stroke-width="1.5"/>
+<text x="1190" y="510" font-size="16" font-weight="600">z = a ⊙ persona gate</text>
+<rect x="1068" y="366" width="244" height="56" rx="7" fill="#fff1e0" stroke="#ea580c" stroke-width="1.5"/>
+<text x="1190" y="388.5" font-size="16" font-weight="600">Down projection</text>
+<text x="1190" y="409.5" font-size="14" font-weight="400">1536 → 512</text>
+<circle cx="1190" cy="276" r="14" fill="#fff" stroke="#475569" stroke-width="1.6"/><path class="wire" d="M1183 276h14 M1190 269v14"/>
+<text x="1190" y="236" font-size="16" font-weight="600">Block output   [B, T, 512]</text>
+<rect x="1330" y="550" width="190" height="165" rx="7" fill="#fff1e0" stroke="#ea580c" stroke-width="1.5"/>
+<text x="1425" y="595.5" font-size="16" font-weight="600">Persona gate</text>
+<text x="1425" y="616.5" font-size="14" font-weight="400">skill mix [12] → proj [32]</text>
+<text x="1425" y="637.5" font-size="14" font-weight="400">p = persona[32] + proj</text>
+<text x="1425" y="658.5" font-size="14" font-weight="400">Wₚ   [1536 × 32]</text>
+<text x="1425" y="679.5" font-size="14" font-weight="400">g = 1 + 0.2 tanh(Wₚ p)</text>
+<path class="wire" d="M1425 550V505H1314" marker-end="url(#a)"/>
+<path class="zoom" d="M1190 449H1425V429" marker-end="url(#a)"/>
+<rect x="1330" y="354" width="190" height="75" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="1425" y="375.5" font-size="16" font-weight="600">Neuron utility EMA</text>
+<text x="1425" y="396.5" font-size="14" font-weight="400">Mean |z| by skill</text>
+<text x="1425" y="417.5" font-size="14" font-weight="400">U   [1536 × 12]</text>
+<path class="wire" d="M1425 354V320" marker-end="url(#a)"/>
+<rect x="1330" y="218" width="190" height="102" rx="7" fill="#f3e8ff" stroke="#9333ea" stroke-width="1.5"/>
+<text x="1425" y="242.5" font-size="16" font-weight="600">C3-GALEFORCE</text>
+<text x="1425" y="263.5" font-size="14" font-weight="400">Deepen niche or bridge</text>
+<text x="1425" y="284.5" font-size="14" font-weight="400">via utility similarity</text>
+<text x="1425" y="305.5" font-size="14" font-weight="400">Update shard weights</text>
+<text x="1286" y="854" font-size="14" font-weight="400">Laggard learning rate during bridging: 0.25×.</text>
+<text x="256" y="854" font-size="14" font-weight="400">Deepest exit: 2 + (4 × 4) + 2 = 20 layers.</text>
+</svg>

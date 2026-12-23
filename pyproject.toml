@@ -1,0 +1,9 @@
+[project]
+name = "lf0-jax"
+version = "0.1.0"
+description = "Open-source JAX implementation of lf0 A2-GALEFORCE looped transformers with function-preserving width growth and Muon+AdamW."
+license = "Apache-2.0"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
