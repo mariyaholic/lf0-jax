@@ -490,12 +490,49 @@ def _run_smoke_test(out_path: Path) -> int:
     return 0
 
 
+def _maybe_pull_hf(hf_repo: str | None, hf_path: str, out_path: Path) -> None:
+    if not hf_repo or out_path.is_file():
+        return
+    try:
+        from huggingface_hub import hf_hub_download
+
+        tok = os.environ.get("HF_TOKEN") or None
+        local = hf_hub_download(repo_id=hf_repo, filename=hf_path, repo_type="dataset", token=tok)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(Path(local).read_bytes())
+        print(f"[HF RESUME] Downloaded {hf_repo}/{hf_path} -> {out_path}", flush=True)
+    except Exception as exc:
+        print(f"[HF RESUME] No prior remote file ({type(exc).__name__}: {str(exc)[:120]})", flush=True)
+
+
+def _maybe_push_hf(hf_repo: str | None, hf_path: str, out_path: Path, accepted: int, out_tok: int) -> None:
+    if not hf_repo or not out_path.is_file():
+        return
+    try:
+        from huggingface_hub import HfApi
+
+        tok = os.environ.get("HF_TOKEN") or None
+        HfApi(token=tok).upload_file(
+            path_or_fileobj=str(out_path),
+            path_in_repo=hf_path,
+            repo_id=hf_repo,
+            repo_type="dataset",
+            commit_message=f"Sync synth checkpoint: {accepted} docs ({out_tok} out_tok)",
+        )
+        print(f"[HF SYNC] Uploaded {hf_repo}/{hf_path} ({accepted} docs, {out_tok:,} out_tok)", flush=True)
+    except Exception as exc:
+        print(f"[HF SYNC WARN] Upload failed ({type(exc).__name__}: {str(exc)[:160]})", flush=True)
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Grounded DeepSeek generator with opencode-go <-> free failover.")
     p.add_argument("--provider", choices=tuple(PROVIDER_DEFAULTS.keys()), default="opencode-go")
     p.add_argument("--profile", choices=("technical_cot", "general_decay"), default="technical_cot")
     p.add_argument("--seed-jsonl", type=Path, default=None)
     p.add_argument("--out", type=Path, default=Path("./deepseek_tech_cot.jsonl"))
+    p.add_argument("--hf-repo", type=str, default=None)
+    p.add_argument("--hf-path", type=str, default="synth/deepseek_tech_cot.jsonl")
+    p.add_argument("--hf-sync-every", type=int, default=200)
     p.add_argument("--base-url", type=str, default=None)
     p.add_argument("--model", type=str, default=None)
     p.add_argument("--api-key-env", type=str, default=None)
@@ -535,10 +572,11 @@ def main() -> int:
         manila = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M UTC+8")
         print(f"[WARN] Current time ({manila}) is inside DeepSeek 2x peak window.", flush=True)
 
+    _maybe_pull_hf(args.hf_repo, args.hf_path, args.out)
     done_idxs, r_in, r_out, r_usd, r_acc = _load_existing_resume(args.out)
     print(
         f"Provider={args.provider} ({model}) | fallback_free={use_fallback} | profile={args.profile} | "
-        f"resumed={r_acc} docs ({r_out:,} out_tok)",
+        f"hf_repo={args.hf_repo or 'none'} | resumed={r_acc} docs ({r_out:,} out_tok)",
         flush=True,
     )
 
@@ -645,6 +683,8 @@ def main() -> int:
                         "est_usd": round(cost, 6),
                     }) + "\n")
                     fh.flush()
+                    if args.hf_repo and args.hf_sync_every > 0 and (state["accepted"] - r_acc) % args.hf_sync_every == 0:
+                        _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
                 else:
                     state["rejected"] += 1
                 hit_tok = state["out_tok"] >= args.target_tokens
@@ -661,6 +701,7 @@ def main() -> int:
             if state["stop"]:
                 break
 
+    _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
     print(
         f"[SYNTH DONE] {json.dumps(state)} switches_to_free={router.switches_to_free} switches_to_go={router.switches_to_go}",
         flush=True,
