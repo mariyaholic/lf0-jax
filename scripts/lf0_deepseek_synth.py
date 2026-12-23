@@ -11,7 +11,7 @@ backoff, USD budget tracking, Manila peak-hour checks, and exact resume-from-JSO
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -337,9 +337,10 @@ def _load_existing_resume(out_path: Path) -> tuple[set[int], int, int, float, in
     return done_idxs, in_tok, out_tok, usd, accepted
 
 
-def _load_seeds(seed_jsonl: Path | None, limit: int, profile: str) -> list[str]:
+def _iter_seeds(seed_jsonl: Path | None, limit: int, profile: str):
+    """Lazily yield (seed_idx, passage_text) without preloading the whole corpus into RAM."""
+    emitted = 0
     if seed_jsonl is not None:
-        out: list[str] = []
         with seed_jsonl.open("r", encoding="utf-8") as fh:
             for line in fh:
                 line = line.strip()
@@ -348,14 +349,14 @@ def _load_seeds(seed_jsonl: Path | None, limit: int, profile: str) -> list[str]:
                 obj = json.loads(line)
                 txt = obj.get("text") or ""
                 if len(txt) >= 120:
-                    out.append(txt)
-                    if len(out) >= limit:
-                        break
-        return out
+                    yield emitted, txt
+                    emitted += 1
+                    if emitted >= limit:
+                        return
+        return
 
     from datasets import load_dataset
 
-    out = []
     if profile == "technical_cot":
         streams = []
         try:
@@ -371,12 +372,13 @@ def _load_seeds(seed_jsonl: Path | None, limit: int, profile: str) -> list[str]:
             print(f"[WARN] finemath-4plus unavailable ({exc}); using fineweb-edu only.", flush=True)
 
         idx = 0
-        while len(out) < limit and streams:
-            tag, it = streams[idx % len(streams)]
+        while emitted < limit and streams:
+            pos = idx % len(streams)
+            tag, it = streams[pos]
             try:
                 row = next(it)
             except StopIteration:
-                streams.pop(idx % len(streams))
+                streams.pop(pos)
                 continue
             idx += 1
             if tag == "edu":
@@ -385,17 +387,18 @@ def _load_seeds(seed_jsonl: Path | None, limit: int, profile: str) -> list[str]:
                     continue
             txt = row.get("text") or ""
             if len(txt) >= 240:
-                out.append(txt)
-        return out
+                yield emitted, txt
+                emitted += 1
+        return
 
     ds = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True)
     for row in ds:
         txt = row.get("text") or ""
         if len(txt) >= 240:
-            out.append(txt)
-            if len(out) >= limit:
-                break
-    return out
+            yield emitted, txt
+            emitted += 1
+            if emitted >= limit:
+                return
 
 
 def _resolve_api_key(key_envs: tuple[str, ...], override_env: str | None) -> str:
@@ -585,14 +588,12 @@ def main() -> int:
         flush=True,
     )
 
-    seeds = _load_seeds(args.seed_jsonl, args.seed_limit, args.profile)
-    pending_items = [(i, s) for i, s in enumerate(seeds) if i not in done_idxs]
-    print(f"Seeds loaded={len(seeds):,} | remaining={len(pending_items):,} | target={args.target_tokens:,} tok", flush=True)
-
     router = TierRouter(has_fallback=use_fallback, go_probe_seconds=max(60.0, args.go_probe_minutes * 60.0))
     lock = threading.Lock()
     state = {"in_tok": r_in, "out_tok": r_out, "usd": r_usd, "accepted": r_acc, "rejected": 0, "stop": False}
+    t_run = time.perf_counter()
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Streaming seeds lazily (limit={args.seed_limit:,}, target={args.target_tokens:,} tok, conc={args.concurrency})...", flush=True)
 
     def _call_with_retry(sys_prompt: str, passage: str):
         max_retries = 5
@@ -663,49 +664,77 @@ def main() -> int:
         cost = _estimate_cost(in_t, out_t, peak=is_manila_peak(), is_free=is_free)
         return idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod
 
-    with args.out.open("a", encoding="utf-8") as fh, ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        futs = [pool.submit(_worker, i, s) for i, s in pending_items]
-        for fut in as_completed(futs):
-            try:
-                res = fut.result()
-            except Exception as exc:
-                print(f"[WARN] Request failed: {exc}", flush=True)
-                continue
-            if res is None:
-                continue
-            idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod = res
+    max_in_flight = max(args.concurrency * 4, 16)
+    seed_iter = _iter_seeds(args.seed_jsonl, args.seed_limit, args.profile)
+    exhausted = False
+    in_flight = set()
+
+    def _submit_next(pool):
+        nonlocal exhausted
+        while not exhausted and len(in_flight) < max_in_flight:
             with lock:
-                state["in_tok"] += in_t
-                state["out_tok"] += out_t
-                state["usd"] += cost
-                if ok:
-                    state["accepted"] += 1
-                    fh.write(json.dumps({
-                        "seed_idx": idx,
-                        "text": final_txt,
-                        "family": fam,
-                        "model": used_mod,
-                        "in_tokens": in_t,
-                        "out_tokens": out_t,
-                        "est_usd": round(cost, 6),
-                    }) + "\n")
-                    fh.flush()
-                    if args.hf_repo and args.hf_sync_every > 0 and (state["accepted"] - r_acc) % args.hf_sync_every == 0:
-                        _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
-                else:
-                    state["rejected"] += 1
-                hit_tok = state["out_tok"] >= args.target_tokens
-                hit_usd = (args.max_usd > 0.0 and state["usd"] >= args.max_usd)
-                if hit_tok or hit_usd:
-                    state["stop"] = True
-                if (state["accepted"] + state["rejected"]) % 50 == 0:
-                    print(
-                        f"[SYNTH] acc={state['accepted']} rej={state['rejected']} "
-                        f"out_tok={state['out_tok']:,}/{args.target_tokens:,} "
-                        f"tier={router.active} last={used_mod} usd=${state['usd']:.3f}",
-                        flush=True,
-                    )
-            if state["stop"]:
+                if state["stop"]:
+                    exhausted = True
+                    return
+            try:
+                idx, s = next(seed_iter)
+            except StopIteration:
+                exhausted = True
+                return
+            if idx in done_idxs:
+                continue
+            in_flight.add(pool.submit(_worker, idx, s))
+
+    with args.out.open("a", encoding="utf-8") as fh, ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        _submit_next(pool)
+        while in_flight:
+            done_set, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done_set:
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    print(f"[WARN] Request failed: {exc}", flush=True)
+                    continue
+                if res is None:
+                    continue
+                idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod = res
+                with lock:
+                    state["in_tok"] += in_t
+                    state["out_tok"] += out_t
+                    state["usd"] += cost
+                    if ok:
+                        state["accepted"] += 1
+                        fh.write(json.dumps({
+                            "seed_idx": idx,
+                            "text": final_txt,
+                            "family": fam,
+                            "model": used_mod,
+                            "in_tokens": in_t,
+                            "out_tokens": out_t,
+                            "est_usd": round(cost, 6),
+                        }) + "\n")
+                        fh.flush()
+                        if args.hf_repo and args.hf_sync_every > 0 and (state["accepted"] - r_acc) % args.hf_sync_every == 0:
+                            _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
+                    else:
+                        state["rejected"] += 1
+                    hit_tok = state["out_tok"] >= args.target_tokens
+                    hit_usd = (args.max_usd > 0.0 and state["usd"] >= args.max_usd)
+                    if hit_tok or hit_usd:
+                        state["stop"] = True
+                    total_done = (state["accepted"] - r_acc) + state["rejected"]
+                    if total_done == 1 or total_done % 25 == 0:
+                        elapsed_s = max(1e-6, time.perf_counter() - t_run)
+                        tps = (state["out_tok"] - r_out) / elapsed_s
+                        print(
+                            f"[SYNTH] acc={state['accepted']} rej={state['rejected']} "
+                            f"out_tok={state['out_tok']:,}/{args.target_tokens:,} tok/s={tps:,.1f} "
+                            f"tier={router.active} last={used_mod} usd=${state['usd']:.3f}",
+                            flush=True,
+                        )
+            if not state["stop"]:
+                _submit_next(pool)
+            else:
                 break
 
     _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
