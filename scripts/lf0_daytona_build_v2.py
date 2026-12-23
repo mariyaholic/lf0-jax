@@ -854,25 +854,160 @@ def _hf_download_file(hf_repo: str, remote_rel: str, dst_path: Path, check: bool
         return False
 
 
-def _hf_upload_file(hf_repo: str, local_path: Path, remote_rel: str, commit_msg: str) -> None:
-    from huggingface_hub import HfApi
+def _is_hf_rate_limit(exc: Exception) -> tuple[bool, float]:
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    msg = str(exc).lower()
+    is_rl = (status == 429) or ("429" in msg) or ("too many requests" in msg) or ("rate limit" in msg)
+    retry_after = 0.0
+    if resp is not None:
+        headers = getattr(resp, "headers", None) or {}
+        ra = headers.get("Retry-After") or headers.get("retry-after")
+        if ra:
+            try:
+                retry_after = float(ra)
+            except Exception:
+                pass
+    return is_rl, retry_after
+
+
+def _hf_commit_operations(hf_repo: str, file_pairs: list[tuple[Path, str]], commit_msg: str) -> None:
+    from huggingface_hub import CommitOperationAdd, HfApi
 
     tok = os.environ.get("HF_TOKEN") or None
     api = HfApi(token=tok)
-    for attempt in range(1, 4):
+    ops = [
+        CommitOperationAdd(path_in_repo=rel, path_or_fileobj=str(local_p))
+        for local_p, rel in file_pairs
+    ]
+    rl_schedule = (60.0, 120.0, 180.0, 300.0, 300.0, 600.0, 600.0, 600.0)
+    last_exc: Exception | None = None
+    for attempt in range(1, 9):
         try:
-            api.upload_file(
-                path_or_fileobj=str(local_path),
-                path_in_repo=remote_rel,
+            api.create_commit(
                 repo_id=hf_repo,
                 repo_type="dataset",
+                operations=ops,
                 commit_message=commit_msg,
             )
             return
         except Exception as exc:
-            print(f"[WARN] HF upload attempt {attempt} failed for {remote_rel}: {str(exc)[:220]}", flush=True)
-            time.sleep(3 * attempt)
-    raise RuntimeError(f"HF upload failed after 3 attempts: {hf_repo}/{remote_rel}")
+            last_exc = exc
+            is_rl, retry_after = _is_hf_rate_limit(exc)
+            if attempt >= 8:
+                break
+            if is_rl:
+                sleep_s = max(retry_after, rl_schedule[attempt - 1])
+                print(
+                    f"[WARN] HF 429 rate limit on commit (attempt {attempt}/8); sleeping {sleep_s:.0f}s...",
+                    flush=True,
+                )
+            else:
+                sleep_s = min(60.0, 5.0 * attempt)
+                print(
+                    f"[WARN] HF commit attempt {attempt}/8 failed ({str(exc)[:220]}); sleeping {sleep_s:.0f}s...",
+                    flush=True,
+                )
+            time.sleep(sleep_s)
+    raise RuntimeError(f"HF commit failed after 8 attempts on {hf_repo}: {last_exc}")
+
+
+def _hf_upload_file(hf_repo: str, local_path: Path, remote_rel: str, commit_msg: str) -> None:
+    _hf_commit_operations(hf_repo, [(local_path, remote_rel)], commit_msg)
+
+
+def _reconcile_hf_state(
+    hf_repo: str,
+    hf_stage: str,
+    stage_dir: Path,
+    split_key: str,
+    manifest: dict,
+    man_path: Path,
+    res_path: Path,
+) -> None:
+    from huggingface_hub import HfApi, hf_hub_download
+
+    tok = os.environ.get("HF_TOKEN") or None
+    api = HfApi(token=tok)
+    repo_files = set(api.list_repo_files(repo_id=hf_repo, repo_type="dataset"))
+    train_dir = stage_dir / "train"
+    shards = manifest["splits"][split_key]["shards"]
+    listed_bins = {Path(s["path"]).name for s in shards}
+
+    if train_dir.is_dir():
+        for fp in list(train_dir.iterdir()):
+            if not fp.is_file():
+                continue
+            if fp.name.startswith("shard_") and (fp.name.endswith(".bin") or fp.name.endswith(".docidx")):
+                bin_name = fp.name[:-7] + ".bin" if fp.name.endswith(".docidx") else fp.name
+                if bin_name not in listed_bins:
+                    print(f"[RECONCILE] Removing orphan local artifact {fp.name}", flush=True)
+                    fp.unlink(missing_ok=True)
+
+    reconcile_pairs: list[tuple[Path, str]] = []
+    confirmed_local_cleanup: list[Path] = []
+    for entry in shards:
+        bin_name = Path(entry["path"]).name
+        idx_name = Path(entry["docidx_path"]).name
+        hf_bin = f"{hf_stage}/train/{bin_name}"
+        hf_idx = f"{hf_stage}/train/{idx_name}"
+        loc_bin = train_dir / bin_name
+        loc_idx = train_dir / idx_name
+
+        if hf_bin not in repo_files:
+            if loc_bin.is_file():
+                reconcile_pairs.append((loc_bin, hf_bin))
+                confirmed_local_cleanup.append(loc_bin)
+            else:
+                raise RuntimeError(f"Manifest/HF mismatch: {bin_name} missing locally and remotely")
+        elif loc_bin.is_file():
+            confirmed_local_cleanup.append(loc_bin)
+
+        if hf_idx not in repo_files:
+            if loc_idx.is_file():
+                reconcile_pairs.append((loc_idx, hf_idx))
+                confirmed_local_cleanup.append(loc_idx)
+            else:
+                raise RuntimeError(f"Manifest/HF mismatch: {idx_name} missing locally and remotely")
+        elif loc_idx.is_file():
+            confirmed_local_cleanup.append(loc_idx)
+
+    remote_man_rel = f"{hf_stage}/manifest.json"
+    remote_res_rel = f"{hf_stage}/resume_state.json"
+    need_meta_sync = bool(reconcile_pairs)
+    if remote_man_rel not in repo_files:
+        need_meta_sync = True
+    elif not need_meta_sync:
+        try:
+            rm_local = hf_hub_download(repo_id=hf_repo, filename=remote_man_rel, repo_type="dataset", token=tok)
+            rm_data = json.loads(Path(rm_local).read_text(encoding="utf-8"))
+            rm_n = len(rm_data.get("splits", {}).get(split_key, {}).get("shards", []))
+            if len(shards) > rm_n:
+                need_meta_sync = True
+                print(f"[RECONCILE] Local manifest has {len(shards)} shards vs remote {rm_n}; syncing metadata.", flush=True)
+        except Exception as exc:
+            print(f"[RECONCILE WARN] Could not compare remote manifest ({str(exc)[:160]}); syncing metadata.", flush=True)
+            need_meta_sync = True
+
+    if need_meta_sync:
+        reconcile_pairs.append((man_path, remote_man_rel))
+        if res_path.is_file():
+            reconcile_pairs.append((res_path, remote_res_rel))
+        print(
+            f"[RECONCILE] Committing {len(reconcile_pairs)} file(s) atomically to {hf_repo}/{hf_stage}...",
+            flush=True,
+        )
+        _hf_commit_operations(
+            hf_repo,
+            reconcile_pairs,
+            f"Reconcile {hf_stage} ({len(shards)} shards)",
+        )
+        print(f"[RECONCILE OK] Remote HF synced at {len(shards)} shards.", flush=True)
+    else:
+        print(f"[RECONCILE OK] Remote HF already matches {len(shards)} shards.", flush=True)
+
+    for fp in confirmed_local_cleanup:
+        fp.unlink(missing_ok=True)
 
 
 def _load_tokenizer(work_dir: Path, args: argparse.Namespace):
@@ -1110,16 +1245,7 @@ def _write_and_publish_shard(
     hf_bin = f"{hf_stage}/train/{bin_name}" if args.hf_repo else ""
     hf_idx = f"{hf_stage}/train/{idx_name}" if args.hf_repo else ""
 
-    # Transactional publication: upload .bin + .docidx FIRST, update manifest ONLY after upload succeeds.
-    if args.hf_repo and not args.smoke_test:
-        print(f"Uploading HF {args.hf_repo}/{hf_bin} ({n_tok:,} tok, {bin_path.stat().st_size / (1024*1024):.1f} MiB)...", flush=True)
-        _hf_upload_file(args.hf_repo, bin_path, hf_bin, f"Add {args.split} {bin_name} ({source_name}, {n_tok} tok)")
-        _hf_upload_file(args.hf_repo, idx_path, hf_idx, f"Add {args.split} {idx_name}")
-    elif not args.no_upload and not args.smoke_test:
-        print(f"Uploading {remote_bin} ({n_tok:,} tok, {bin_path.stat().st_size / (1024*1024):.1f} MiB)...", flush=True)
-        _modal_put(args.modal_volume, bin_path, remote_bin)
-        _modal_put(args.modal_volume, idx_path, remote_idx)
-
+    # Build metadata updates in temp files first so failed commits leave local state untouched.
     entry = {
         "path": (f"hf://{args.hf_repo}/{hf_bin}" if args.hf_repo else f"/vol{remote_bin}"),
         "docidx_path": (f"hf://{args.hf_repo}/{hf_idx}" if args.hf_repo else f"/vol{remote_idx}"),
@@ -1135,24 +1261,61 @@ def _write_and_publish_shard(
 
     tmp_man = man_path.with_suffix(".json.tmp")
     tmp_man.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
-    os.replace(tmp_man, man_path)
-
     tmp_res = resume_path.with_suffix(".json.tmp")
     tmp_res.write_text(json.dumps(resume_state, indent=2), encoding="utf-8")
-    os.replace(tmp_res, resume_path)
-
-    bloom.save(bloom_path)
 
     if args.hf_repo and not args.smoke_test:
-        _hf_upload_file(args.hf_repo, man_path, f"{hf_stage}/manifest.json", f"Update {args.split} manifest (shard {shard_idx:04d})")
-        _hf_upload_file(args.hf_repo, resume_path, f"{hf_stage}/resume_state.json", f"Update {args.split} resume state (shard {shard_idx:04d})")
+        size_mib = (bin_path.stat().st_size + idx_path.stat().st_size) / (1024 * 1024)
+        print(
+            f"Committing HF {args.hf_repo}/{hf_bin} + docidx + manifest + resume ({n_tok:,} tok, {size_mib:.1f} MiB)...",
+            flush=True,
+        )
+        try:
+            _hf_commit_operations(
+                args.hf_repo,
+                [
+                    (bin_path, hf_bin),
+                    (idx_path, hf_idx),
+                    (tmp_man, f"{hf_stage}/manifest.json"),
+                    (tmp_res, f"{hf_stage}/resume_state.json"),
+                ],
+                f"Add {args.split} {bin_name} + manifest/resume ({source_name}, {n_tok} tok)",
+            )
+        except Exception:
+            manifest["splits"][split_key]["shards"].pop()
+            manifest["splits"][split_key]["tokens"] = sum(int(s["tokens"]) for s in manifest["splits"][split_key]["shards"])
+            manifest["splits"][split_key]["docs"] = sum(int(s["docs"]) for s in manifest["splits"][split_key]["shards"])
+            tmp_man.unlink(missing_ok=True)
+            tmp_res.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_man, man_path)
+        os.replace(tmp_res, resume_path)
+        bloom.save(bloom_path)
         bin_path.unlink(missing_ok=True)
         idx_path.unlink(missing_ok=True)
     elif not args.no_upload and not args.smoke_test:
+        print(f"Uploading {remote_bin} ({n_tok:,} tok, {bin_path.stat().st_size / (1024*1024):.1f} MiB)...", flush=True)
+        try:
+            _modal_put(args.modal_volume, bin_path, remote_bin)
+            _modal_put(args.modal_volume, idx_path, remote_idx)
+        except Exception:
+            manifest["splits"][split_key]["shards"].pop()
+            manifest["splits"][split_key]["tokens"] = sum(int(s["tokens"]) for s in manifest["splits"][split_key]["shards"])
+            manifest["splits"][split_key]["docs"] = sum(int(s["docs"]) for s in manifest["splits"][split_key]["shards"])
+            tmp_man.unlink(missing_ok=True)
+            tmp_res.unlink(missing_ok=True)
+            raise
+        os.replace(tmp_man, man_path)
+        os.replace(tmp_res, resume_path)
+        bloom.save(bloom_path)
         _modal_put(args.modal_volume, man_path, f"{remote_stage_dir}/manifest.json")
         _modal_put(args.modal_volume, resume_path, f"{remote_stage_dir}/resume_state.json")
         bin_path.unlink(missing_ok=True)
         idx_path.unlink(missing_ok=True)
+    else:
+        os.replace(tmp_man, man_path)
+        os.replace(tmp_res, resume_path)
+        bloom.save(bloom_path)
     return entry
 
 
@@ -1322,6 +1485,9 @@ def main() -> int:
     manifest.setdefault("splits", {}).setdefault(split_key, {"tokens": 0, "docs": 0, "shards": []})
     resume_state = json.loads(res_path.read_text(encoding="utf-8")) if res_path.is_file() else {"sources": {}, "v1_preloaded": False}
 
+    if args.hf_repo and man_path.is_file():
+        _reconcile_hf_state(args.hf_repo, hf_stage, stage_dir, split_key, manifest, man_path, res_path)
+
     bloom_path = work_dir / "bloom.bin"
     bloom = FixedBloomFilter(size_mb=args.bloom_mb, path=bloom_path)
     if args.v1_dir is not None and not resume_state.get("v1_preloaded", False):
@@ -1424,6 +1590,8 @@ def main() -> int:
                 if st["accepted"] >= rem_budget:
                     break
         except Exception as exc:
+            if str(exc).startswith(("HF commit failed", "modal volume put failed")):
+                raise
             print(f"[ERROR] Source {name} stopped early: {exc}", flush=True)
 
         if st["accepted"] < rem_budget and pending:

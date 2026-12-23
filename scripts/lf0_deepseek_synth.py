@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import random
 import re
+import signal
 import threading
 import time
 import urllib.error
@@ -513,23 +514,56 @@ def _maybe_pull_hf(hf_repo: str | None, hf_path: str, out_path: Path) -> None:
         print(f"[HF RESUME] No prior remote file ({type(exc).__name__}: {str(exc)[:120]})", flush=True)
 
 
-def _maybe_push_hf(hf_repo: str | None, hf_path: str, out_path: Path, accepted: int, out_tok: int) -> None:
-    if not hf_repo or not out_path.is_file():
-        return
-    try:
-        from huggingface_hub import HfApi
+def _is_hf_rate_limit(exc: Exception) -> tuple[bool, float]:
+    """Detect HTTP 429 / rate limit from huggingface_hub exceptions and extract Retry-After."""
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    msg = str(exc).lower()
+    is_rl = (status == 429) or ("429" in msg) or ("too many requests" in msg) or ("rate limit" in msg)
+    retry_after = 0.0
+    if resp is not None:
+        headers = getattr(resp, "headers", None) or {}
+        ra = headers.get("Retry-After") or headers.get("retry-after")
+        if ra:
+            try:
+                retry_after = float(ra)
+            except Exception:
+                pass
+    return is_rl, retry_after
 
-        tok = os.environ.get("HF_TOKEN") or None
-        HfApi(token=tok).upload_file(
-            path_or_fileobj=str(out_path),
-            path_in_repo=hf_path,
-            repo_id=hf_repo,
-            repo_type="dataset",
-            commit_message=f"Sync synth checkpoint: {accepted} docs ({out_tok} out_tok)",
-        )
-        print(f"[HF SYNC] Uploaded {hf_repo}/{hf_path} ({accepted} docs, {out_tok:,} out_tok)", flush=True)
-    except Exception as exc:
-        print(f"[HF SYNC WARN] Upload failed ({type(exc).__name__}: {str(exc)[:160]})", flush=True)
+
+def _maybe_push_hf(hf_repo: str | None, hf_path: str, out_path: Path, accepted: int, out_tok: int) -> bool:
+    if not hf_repo or not out_path.is_file():
+        return False
+    from huggingface_hub import HfApi
+
+    tok = os.environ.get("HF_TOKEN") or None
+    api = HfApi(token=tok)
+    wait_schedule = (60.0, 180.0, 180.0)
+    for attempt in range(1, 4):
+        try:
+            api.upload_file(
+                path_or_fileobj=str(out_path),
+                path_in_repo=hf_path,
+                repo_id=hf_repo,
+                repo_type="dataset",
+                commit_message=f"Sync synth checkpoint: {accepted} docs ({out_tok} out_tok)",
+            )
+            print(f"[HF SYNC] Uploaded {hf_repo}/{hf_path} ({accepted} docs, {out_tok:,} out_tok)", flush=True)
+            return True
+        except Exception as exc:
+            is_rl, retry_after = _is_hf_rate_limit(exc)
+            if attempt < 3:
+                sleep_s = max(retry_after, wait_schedule[attempt - 1] if is_rl else 10.0 * attempt)
+                tag = "429 rate limit" if is_rl else type(exc).__name__
+                print(
+                    f"[HF SYNC WARN] Upload attempt {attempt}/3 failed ({tag}); sleeping {sleep_s:.0f}s...",
+                    flush=True,
+                )
+                time.sleep(sleep_s)
+                continue
+            print(f"[HF SYNC WARN] Upload failed after 3 attempts ({type(exc).__name__}: {str(exc)[:160]})", flush=True)
+    return False
 
 
 def main() -> int:
@@ -540,7 +574,8 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=Path("./deepseek_tech_cot.jsonl"))
     p.add_argument("--hf-repo", type=str, default=None)
     p.add_argument("--hf-path", type=str, default="synth/deepseek_tech_cot.jsonl")
-    p.add_argument("--hf-sync-every", type=int, default=200)
+    p.add_argument("--hf-sync-every", type=int, default=2500)
+    p.add_argument("--hf-sync-minutes", type=float, default=20.0, help="Minimum minutes between HF repo commits (0 = doc-count only)")
     p.add_argument("--base-url", type=str, default=None)
     p.add_argument("--model", type=str, default=None)
     p.add_argument("--api-key-env", type=str, default=None)
@@ -591,9 +626,28 @@ def main() -> int:
     router = TierRouter(has_fallback=use_fallback, go_probe_seconds=max(60.0, args.go_probe_minutes * 60.0))
     lock = threading.Lock()
     state = {"in_tok": r_in, "out_tok": r_out, "usd": r_usd, "accepted": r_acc, "rejected": 0, "stop": False}
+
+    def _handle_stop(_signum, _frame):
+        with lock:
+            if not state["stop"]:
+                state["stop"] = True
+                print("[SYNTH] Received stop signal; draining and syncing...", flush=True)
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _handle_stop)
+        except Exception:
+            pass
+
     t_run = time.perf_counter()
+    last_sync_t = time.monotonic()
+    last_sync_acc = r_acc
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Streaming seeds lazily (limit={args.seed_limit:,}, target={args.target_tokens:,} tok, conc={args.concurrency})...", flush=True)
+    print(
+        f"Streaming seeds lazily (limit={args.seed_limit:,}, target={args.target_tokens:,} tok, "
+        f"conc={args.concurrency}, hf_sync_every={args.hf_sync_every}, hf_sync_minutes={args.hf_sync_minutes})...",
+        flush=True,
+    )
 
     def _call_with_retry(sys_prompt: str, passage: str):
         max_retries = 5
@@ -698,6 +752,7 @@ def main() -> int:
                 if res is None:
                     continue
                 idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod = res
+                sync_snap = None
                 with lock:
                     state["in_tok"] += in_t
                     state["out_tok"] += out_t
@@ -714,8 +769,16 @@ def main() -> int:
                             "est_usd": round(cost, 6),
                         }) + "\n")
                         fh.flush()
-                        if args.hf_repo and args.hf_sync_every > 0 and (state["accepted"] - r_acc) % args.hf_sync_every == 0:
-                            _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
+                        if args.hf_repo:
+                            if args.hf_sync_minutes > 0:
+                                due = (state["accepted"] > last_sync_acc) and ((time.monotonic() - last_sync_t) >= args.hf_sync_minutes * 60.0)
+                            elif args.hf_sync_every > 0:
+                                due = (state["accepted"] - last_sync_acc) >= args.hf_sync_every
+                            else:
+                                due = False
+                            if due:
+                                last_sync_t = time.monotonic()
+                                sync_snap = (state["accepted"], state["out_tok"])
                     else:
                         state["rejected"] += 1
                     hit_tok = state["out_tok"] >= args.target_tokens
@@ -732,12 +795,18 @@ def main() -> int:
                             f"tier={router.active} last={used_mod} usd=${state['usd']:.3f}",
                             flush=True,
                         )
+                if sync_snap is not None:
+                    acc_snap, out_snap = sync_snap
+                    if _maybe_push_hf(args.hf_repo, args.hf_path, args.out, acc_snap, out_snap):
+                        with lock:
+                            last_sync_acc = max(last_sync_acc, acc_snap)
             if not state["stop"]:
                 _submit_next(pool)
             else:
                 break
 
-    _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
+    if args.hf_repo and state["accepted"] > last_sync_acc:
+        _maybe_push_hf(args.hf_repo, args.hf_path, args.out, state["accepted"], state["out_tok"])
     print(
         f"[SYNTH DONE] {json.dumps(state)} switches_to_free={router.switches_to_free} switches_to_go={router.switches_to_go}",
         flush=True,
