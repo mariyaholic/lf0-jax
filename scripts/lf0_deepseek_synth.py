@@ -229,6 +229,14 @@ def postprocess_generation(family: str, raw_text: str, min_chars: int = 80, max_
     return True, cleaned, "ok"
 
 
+def _assert_no_fast_deepseek(model: str) -> None:
+    ml = (model or "").lower()
+    if "deepseek" in ml and any(tok in ml for tok in ("-fast", "ultrafast", "ultra-fast")):
+        raise ValueError(
+            f"Fast DeepSeek variants are forbidden ({model!r}); use standard 'deepseek-v4.1-flash'."
+        )
+
+
 def _pick_family(rng: random.Random, profile: str) -> tuple[str, str]:
     if profile == "technical_cot":
         families = TECHNICAL_COT_FAMILIES
@@ -541,6 +549,14 @@ def _run_smoke_test(out_path: Path) -> int:
             }) + "\n")
 
     done_idxs, _, out_t, _, acc_resumed = _load_existing_resume(out_path)
+    for bad in ("deepseek-v4.1-flash-fast", "deepseek-v4.1-flash-1214-fast", "deepseek-v4.1-flash-ultra-fast"):
+        try:
+            _assert_no_fast_deepseek(bad)
+            raise AssertionError(f"Expected rejection for {bad}")
+        except ValueError:
+            pass
+    _assert_no_fast_deepseek("deepseek-v4.1-flash")
+    _assert_no_fast_deepseek("deepseek-v4.1-flash:free")
     assert len(seen_fams) == 4, f"Expected all 4 technical_cot families, got {seen_fams}"
     assert accepted == 36 and rejected == 4 and acc_resumed == 36 and len(done_idxs) == 36 and out_t == 36 * 140
     print(
@@ -653,6 +669,9 @@ def main() -> int:
     model = args.model or pdef["model"]
     fallback_url = pdef["fallback_base_url"]
     fallback_model = pdef["fallback_model"]
+    _assert_no_fast_deepseek(model)
+    if fallback_model:
+        _assert_no_fast_deepseek(fallback_model)
     use_fallback = (
         bool(args.fallback_free)
         if args.fallback_free is not None
