@@ -30,6 +30,83 @@ IMAGE = (
 app = modal.App("loopforge-lf0-base-eval")
 
 
+CANARY_PROMPTS = (
+    "What is the color of the sunset?",
+    "Question: What is the color of the sunset?\nAnswer:",
+)
+
+
+def _run_canary_generations(
+    params,
+    buffers,
+    cfg,
+    lf_tok,
+    prompts: tuple[str, ...] = CANARY_PROMPTS,
+    max_new_tokens: int = 48,
+    gen_pad: int = 128,
+) -> dict:
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from lf0_jax.model import forward
+
+    loops = int(cfg.loops)
+    eos_ids = {
+        tid
+        for tok in ("<|endoftext|>", "</s>", "<eos>", "<|end|>")
+        if (tid := lf_tok.token_to_id(tok)) is not None
+    }
+
+    @jax.jit
+    def next_logits_at(p, b, x_pad, pos):
+        out = forward(p, b, x_pad, cfg, all_exits=True).logits[:, 0, :, :]
+        return out[:, pos, :].astype(jnp.float32)
+
+    results = {}
+    for prompt in prompts:
+        p_ids = lf_tok.encode(prompt).ids
+        prompt_out = {}
+        for d in range(loops):
+            cur = list(p_ids[-(gen_pad - 1) :])
+            top5 = []
+            gen_ids = []
+            for step in range(max_new_tokens):
+                pos = len(cur) - 1
+                if pos >= gen_pad - 1:
+                    break
+                x_arr = np.zeros((1, gen_pad), dtype=np.int32)
+                x_arr[0, : len(cur)] = cur
+                lg_all = np.asarray(next_logits_at(params, buffers, jnp.asarray(x_arr), np.int32(pos)))
+                lg = lg_all[d]
+                if step == 0:
+                    lg_s = lg - float(np.max(lg))
+                    probs = np.exp(lg_s) / float(np.sum(np.exp(lg_s)))
+                    top_idx = np.argsort(probs)[::-1][:5]
+                    top5 = [
+                        {"token": lf_tok.decode([int(i)]), "id": int(i), "prob_pct": round(float(probs[i]) * 100.0, 2)}
+                        for i in top_idx
+                    ]
+                nxt = int(np.argmax(lg))
+                if nxt in eos_ids:
+                    break
+                gen_ids.append(nxt)
+                cur.append(nxt)
+            cont = lf_tok.decode(gen_ids)
+            prompt_out[f"d{d+1}"] = {
+                "top5_first_token": top5,
+                "continuation": cont,
+                "n_tokens": len(gen_ids),
+            }
+        results[prompt] = prompt_out
+        print(f"[CANARY] {prompt!r}", flush=True)
+        for d in range(loops):
+            row = prompt_out[f"d{d+1}"]
+            t5_s = ", ".join(f"{x['token']!r}:{x['prob_pct']:.1f}%" for x in row["top5_first_token"][:3])
+            print(f"  d{d+1} (top3: {t5_s}): {row['continuation']!r}", flush=True)
+    return results
+
+
 @app.function(
     image=IMAGE,
     gpu="L4",
@@ -46,6 +123,7 @@ def run_base_eval(
     eval_refs: bool = True,
     refs_only: bool = False,
     reasoning_items: int = 0,
+    canary_only: bool = False,
 ) -> dict:
     import gc
     import json
@@ -72,6 +150,48 @@ def run_base_eval(
     lf_tok = Tokenizer.from_file(str(data_dir / "tokenizer.json"))
 
     print(f"Device: {jax.devices()[0].device_kind} | Anchor: {run_dir / anchor_tag}", flush=True)
+
+    # --- Fast canary-only path (skips HF datasets and refs) ---
+    if canary_only:
+        blob = pickle.loads((run_dir / anchor_tag / "state.pkl").read_bytes())
+        p_raw = blob["params"]
+        vocab_sz, d_model = int(p_raw.embedding_w.shape[0]), int(p_raw.embedding_w.shape[1])
+        d_ff = int(p_raw.core[0].mlp.gate_w.shape[0])
+        n_lag = int(p_raw.core[0].attn.laggard_gamma.shape[0])
+        heads = 4 * n_lag
+        loops = int(p_raw.step_embedding.shape[0])
+        persona_dim = int(p_raw.persona.shape[0])
+        skills = int(p_raw.persona_projection_w.shape[1])
+        n_params = sum(int(a.size) for a in jax.tree.leaves(p_raw) if a is not None)
+        cfg = ModelConfig(
+            architecture="A2-GALEFORCE",
+            vocab_size=vocab_sz,
+            d_model=d_model,
+            d_ff=d_ff,
+            heads=heads,
+            loops=loops,
+            skills=skills,
+            persona_dim=persona_dim,
+            entropy_threshold=1.0,
+            attn_mode="dense",
+            remat=True,
+        )
+        params = jax.tree.map(lambda a: jnp.asarray(a, dtype=jnp.bfloat16) if a is not None else None, blob["params"])
+        buffers = jax.tree.map(lambda a: jnp.asarray(a, dtype=jnp.bfloat16) if a is not None else None, blob["buffers"])
+        canary = _run_canary_generations(params, buffers, cfg, lf_tok)
+        meta_path = run_dir / anchor_tag / "meta.json"
+        ckpt_meta = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        report = {
+            "anchor_tag": anchor_tag,
+            "stage_step": ckpt_meta.get("stage_step"),
+            "global_tokens": ckpt_meta.get("global_tokens"),
+            "model_cfg": {"d_model": d_model, "d_ff": d_ff, "heads": heads, "loops": loops, "params": n_params},
+            "canary_generations": canary,
+            "elapsed_s": round(time.perf_counter() - t0, 1),
+        }
+        print("\n=== CANARY SUMMARY ===", flush=True)
+        print(json.dumps(report, indent=2), flush=True)
+        return report
 
     # --- 1. Load standardized Parquet eval datasets ---
     print("Loading benchmark datasets...", flush=True)
@@ -365,6 +485,8 @@ def run_base_eval(
             },
         }
 
+        lf0_results["canary_generations"] = _run_canary_generations(params, buffers, cfg, lf_tok)
+
         if reasoning_items > 0:
             import sys as _sys
             if "/app/scripts" not in _sys.path:
@@ -529,6 +651,7 @@ def main(
     eval_refs: bool = True,
     refs_only: bool = False,
     reasoning_items: int = 0,
+    canary_only: bool = False,
 ):
     run_base_eval.remote(
         run_id=run_id,
@@ -537,4 +660,5 @@ def main(
         eval_refs=eval_refs,
         refs_only=refs_only,
         reasoning_items=reasoning_items,
+        canary_only=canary_only,
     )
