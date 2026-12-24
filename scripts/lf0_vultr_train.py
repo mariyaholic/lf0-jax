@@ -1511,6 +1511,8 @@ def main() -> int:
                 "phase": self.phase,
                 "niche": int(self.niche),
                 "probe_cursor": int(self.probe_cursor),
+                "last_gains": [float(x) for x in self.last_gains],
+                "last_ents": [float(x) for x in self.last_ents],
             }
 
         def load_state(self, st: dict | None) -> None:
@@ -1522,6 +1524,12 @@ def main() -> int:
             self.phase = str(st.get("phase", "deepen"))
             self.niche = int(st.get("niche", 0))
             self.probe_cursor = int(st.get("probe_cursor", 0)) % max(1, self.n_shards)
+            lg = st.get("last_gains")
+            if lg is not None and len(lg) == self.n_shards:
+                self.last_gains = np.asarray(lg, dtype=np.float64)
+            le = st.get("last_ents")
+            if le is not None and len(le) == self.n_shards:
+                self.last_ents = np.asarray(le, dtype=np.float64)
 
         def update(self, params_i, buffers_i, stream: PackedShardStream, probe_bs: int):
             if 0 < self.max_probe_shards < self.n_shards:

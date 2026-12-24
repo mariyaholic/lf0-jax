@@ -190,3 +190,57 @@ def test_reasoning_eval_disjoint_and_balanced():
     for it in items:
         assert it["gold_text"] == it["choices"][it["gold_idx"]]
         assert len(set(it["choices"])) == len(it["choices"])
+
+
+def _extract_c3_class(source: str, label: str):
+    import ast
+    import textwrap
+
+    tree = ast.parse(source, filename=label)
+    cls_node = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.ClassDef) and n.name == "C3GaleforceShardController"
+    )
+    src_lines = source.splitlines()
+    cls_src = textwrap.dedent("\n".join(src_lines[cls_node.lineno - 1 : cls_node.end_lineno]))
+    ns = {"np": np, "PackedShardStream": object}
+    exec(compile(cls_src, f"{label}:C3", "exec"), ns)
+    return ns["C3GaleforceShardController"]
+
+
+def test_c3_state_ema_persistence_and_legacy_compat():
+    import json
+
+    nb = json.loads((SCRIPTS / "lf0_jax_grow1c_muon.ipynb").read_text(encoding="utf-8"))
+    nb_c3_src = "".join(nb["cells"][5]["source"])
+    vt_src = (SCRIPTS / "lf0_vultr_train.py").read_text(encoding="utf-8")
+
+    for label, src in (("lf0_vultr_train.py", vt_src), ("lf0_jax_grow1c_muon.ipynb", nb_c3_src)):
+        cls = _extract_c3_class(src, label)
+        toks = [100, 200, 300, 400]
+        c1 = cls(4, shard_tokens=toks, max_probe_shards=2)
+        c1.last_gains = np.array([0.11, 0.22, 0.33, 0.44], dtype=np.float64)
+        c1.last_ents = np.array([1.5, 1.6, 1.7, 1.8], dtype=np.float64)
+        c1.probe_cursor = 2
+        c1.phase = "bridge"
+        c1.niche = 3
+        st = c1.state()
+        assert "last_gains" in st and "last_ents" in st
+        assert len(st["last_gains"]) == 4 and len(st["last_ents"]) == 4
+
+        c2 = cls(4, shard_tokens=toks, max_probe_shards=2)
+        c2.load_state(st)
+        assert np.allclose(c2.last_gains, c1.last_gains), label
+        assert np.allclose(c2.last_ents, c1.last_ents), label
+        assert c2.probe_cursor == 2 and c2.phase == "bridge" and c2.niche == 3
+
+        # Legacy checkpoint without last_gains/last_ents or wrong-length entries stays safe.
+        legacy = {"weights": [0.25, 0.25, 0.25, 0.25], "phase": "deepen", "niche": 1, "probe_cursor": 1}
+        c3 = cls(4, shard_tokens=toks, max_probe_shards=2)
+        c3.load_state(legacy)
+        assert np.allclose(c3.last_gains, 0.0) and np.allclose(c3.last_ents, 0.0)
+
+        mismatched = dict(legacy, last_gains=[1.0, 2.0], last_ents=[3.0])
+        c4 = cls(4, shard_tokens=toks, max_probe_shards=2)
+        c4.load_state(mismatched)
+        assert np.allclose(c4.last_gains, 0.0) and np.allclose(c4.last_ents, 0.0)
