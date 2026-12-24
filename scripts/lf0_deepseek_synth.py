@@ -52,8 +52,8 @@ PROVIDER_DEFAULTS: dict[str, dict] = {
         "base_url": "https://tokenharbor.ai/v1",
         "model": "deepseek-v4.1-flash",
         "key_envs": ("TOKENHARBOR_API_KEY",),
-        "fallback_base_url": None,
-        "fallback_model": None,
+        "fallback_base_url": "https://tokenharbor.ai/v1",
+        "fallback_model": "deepseek-v4.1-flash:free",
     },
     "tokenharbor-free": {
         "base_url": "https://tokenharbor.ai/v1",
@@ -674,9 +674,9 @@ def main() -> int:
         max_retries = 2 if args.provider == "opencode-free" else 5
         for attempt in range(max_retries):
             tier, is_probe = router.pick_tier()
-            use_free = (tier == "fallback") or (args.provider in ("opencode-free", "tokenharbor-free")) or (":free" in t_mod)
             t_url = fallback_url if (tier == "fallback" and fallback_url) else base_url
             t_mod = fallback_model if (tier == "fallback" and fallback_model) else model
+            use_free = (tier == "fallback") or (args.provider in ("opencode-free", "tokenharbor-free")) or (":free" in t_mod)
             t_tok = 16 if is_probe else args.max_tokens
             try:
                 if is_probe:
