@@ -141,6 +141,41 @@ GENERAL_DECAY_FAMILIES: list[tuple[str, float, str]] = [
     ),
 ]
 
+RESEARCH_2026_FAMILIES: list[tuple[str, float, str]] = [
+    (
+        "res_worked",
+        0.40,
+        "Using the 2026 math, computer science, or quantitative science research summary below as inspiration, "
+        "write one original, self-contained exercise with accessible prerequisites and solve it in 3 to 6 concise, "
+        "verified reasoning steps. Format strictly as:\n"
+        "Problem: <self-contained problem>\nReasoning: <3-6 verified steps>\nAnswer: <concise final answer>\n"
+        "Do not cite paper titles or authors. Output only those three sections.",
+    ),
+    (
+        "res_icot",
+        0.30,
+        "Using the 2026 math, computer science, or quantitative science research summary below as inspiration, "
+        "write one original, self-contained problem with accessible prerequisites, solve and verify it internally, "
+        "and format strictly with these three tags so the steps can be verified and stripped:\n"
+        "[PROBLEM] <self-contained problem>\n[STEPS] <3-6 concise verified steps>\n[ANSWER] <direct concise answer>\n"
+        "Do not cite paper titles or authors. Output only those three tagged sections.",
+    ),
+    (
+        "res_textbook",
+        0.20,
+        "Distill the core transferable definition, mathematical mechanism, or quantitative principle from the "
+        "research summary below into crisp, self-contained textbook prose with clear equations in plain ASCII "
+        "(use x^2, 10^(-3), a_1). No greetings, no citations, no assistant framing. Plain prose only.",
+    ),
+    (
+        "res_counterexample",
+        0.10,
+        "From the research summary below, formulate one concrete statement or hypothesis check and explain clearly "
+        "why a specific condition or assumption is required (or give a simple counterexample when it is dropped). "
+        "No greetings, no citations, no filler. Plain prose only.",
+    ),
+]
+
 _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _FILLER_RE = re.compile(
     r"^\s*(?:sure[,!.:]?|certainly[,!.:]?|here(?:'s| is)\b|as an ai\b|of course[,!.:]?|below is\b)",
@@ -173,7 +208,7 @@ def postprocess_generation(family: str, raw_text: str, min_chars: int = 80, max_
     if _FILLER_RE.match(cleaned):
         return False, "", "filler"
 
-    if family == "tech_icot":
+    if family in ("tech_icot", "res_icot"):
         m = _ICOT_RE.search(cleaned)
         if not m:
             return False, "", "bad_icot_tags"
@@ -189,13 +224,18 @@ def postprocess_generation(family: str, raw_text: str, min_chars: int = 80, max_
 
     if len(cleaned) < min_chars:
         return False, "", "too_short"
-    if family == "tech_cot" and len(cleaned.split()) > max_words:
+    if family in ("tech_cot", "res_worked") and len(cleaned.split()) > max_words:
         return False, "", "cot_too_verbose"
     return True, cleaned, "ok"
 
 
 def _pick_family(rng: random.Random, profile: str) -> tuple[str, str]:
-    families = TECHNICAL_COT_FAMILIES if profile == "technical_cot" else GENERAL_DECAY_FAMILIES
+    if profile == "technical_cot":
+        families = TECHNICAL_COT_FAMILIES
+    elif profile == "research_2026":
+        families = RESEARCH_2026_FAMILIES
+    else:
+        families = GENERAL_DECAY_FAMILIES
     names = [f[0] for f in families]
     weights = [f[1] for f in families]
     p_map = {f[0]: f[2] for f in families}
@@ -285,7 +325,7 @@ def _call_chat_completions(
     system_prompt: str,
     passage: str,
     max_tokens: int,
-    timeout_s: float = 60.0,
+    timeout_s: float = 45.0,
 ) -> tuple[str, int, int]:
     url = base_url.rstrip("/") + "/chat/completions"
     payload = {
@@ -346,7 +386,7 @@ def _load_existing_resume(out_path: Path) -> tuple[set[int], int, int, float, in
 
 
 def _iter_seeds(seed_jsonl: Path | None, limit: int, profile: str):
-    """Lazily yield (seed_idx, passage_text) without preloading the whole corpus into RAM."""
+    """Lazily yield (seed_idx, passage_text, meta) without preloading the whole corpus into RAM."""
     emitted = 0
     if seed_jsonl is not None:
         with seed_jsonl.open("r", encoding="utf-8") as fh:
@@ -357,7 +397,12 @@ def _iter_seeds(seed_jsonl: Path | None, limit: int, profile: str):
                 obj = json.loads(line)
                 txt = obj.get("text") or ""
                 if len(txt) >= 120:
-                    yield emitted, txt
+                    meta = {
+                        k: obj[k]
+                        for k in ("source_id", "source_type", "category", "date")
+                        if k in obj and obj[k] is not None
+                    }
+                    yield emitted, txt, meta
                     emitted += 1
                     if emitted >= limit:
                         return
@@ -395,7 +440,7 @@ def _iter_seeds(seed_jsonl: Path | None, limit: int, profile: str):
                     continue
             txt = row.get("text") or ""
             if len(txt) >= 240:
-                yield emitted, txt
+                yield emitted, txt, {"source_type": tag}
                 emitted += 1
         return
 
@@ -403,7 +448,7 @@ def _iter_seeds(seed_jsonl: Path | None, limit: int, profile: str):
     for row in ds:
         txt = row.get("text") or ""
         if len(txt) >= 240:
-            yield emitted, txt
+            yield emitted, txt, {"source_type": "fineweb_edu"}
             emitted += 1
             if emitted >= limit:
                 return
@@ -576,7 +621,7 @@ def _maybe_push_hf(hf_repo: str | None, hf_path: str, out_path: Path, accepted: 
 def main() -> int:
     p = argparse.ArgumentParser(description="Grounded DeepSeek generator with opencode-go <-> free failover.")
     p.add_argument("--provider", choices=tuple(PROVIDER_DEFAULTS.keys()), default="opencode-go")
-    p.add_argument("--profile", choices=("technical_cot", "general_decay"), default="technical_cot")
+    p.add_argument("--profile", choices=("technical_cot", "general_decay", "research_2026"), default="technical_cot")
     p.add_argument("--seed-jsonl", type=Path, default=None)
     p.add_argument("--out", type=Path, default=Path("./deepseek_tech_cot.jsonl"))
     p.add_argument("--hf-repo", type=str, default=None)
@@ -730,7 +775,7 @@ def main() -> int:
                 raise
         raise RuntimeError("Exhausted retries")
 
-    def _worker(idx: int, passage: str):
+    def _worker(idx: int, passage: str, meta: dict):
         with lock:
             if state["stop"]:
                 return None
@@ -740,7 +785,7 @@ def main() -> int:
         raw_txt, in_t, out_t, used_mod, is_free = _call_with_retry(sys_prompt, passage)
         ok, final_txt, reason = postprocess_generation(fam, raw_txt)
         cost = _estimate_cost(in_t, out_t, peak=is_manila_peak(), is_free=is_free)
-        return idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod
+        return idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod, meta
 
     max_in_flight = max(args.concurrency * 4, 16)
     seed_iter = _iter_seeds(args.seed_jsonl, args.seed_limit, args.profile)
@@ -755,18 +800,21 @@ def main() -> int:
                     exhausted = True
                     return
             try:
-                idx, s = next(seed_iter)
+                idx, s, meta = next(seed_iter)
             except StopIteration:
                 exhausted = True
                 return
             if idx in done_idxs:
                 continue
-            in_flight.add(pool.submit(_worker, idx, s))
+            in_flight.add(pool.submit(_worker, idx, s, meta))
 
     with args.out.open("a", encoding="utf-8") as fh, ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         _submit_next(pool)
         while in_flight:
-            done_set, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+            done_set, in_flight = wait(in_flight, return_when=FIRST_COMPLETED, timeout=120.0)
+            if not done_set:
+                print(f"[SYNTH HEARTBEAT] waiting on {len(in_flight)} in-flight request(s)...", flush=True)
+                continue
             for fut in done_set:
                 try:
                     res = fut.result()
@@ -781,7 +829,7 @@ def main() -> int:
                     continue
                 if res is None:
                     continue
-                idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod = res
+                idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod, meta = res
                 sync_snap = None
                 with lock:
                     state["consecutive_errors"] = 0
@@ -790,7 +838,7 @@ def main() -> int:
                     state["usd"] += cost
                     if ok:
                         state["accepted"] += 1
-                        fh.write(json.dumps({
+                        rec = {
                             "seed_idx": idx,
                             "text": final_txt,
                             "family": fam,
@@ -798,7 +846,10 @@ def main() -> int:
                             "in_tokens": in_t,
                             "out_tokens": out_t,
                             "est_usd": round(cost, 6),
-                        }) + "\n")
+                        }
+                        if meta:
+                            rec.update(meta)
+                        fh.write(json.dumps(rec) + "\n")
                         fh.flush()
                         if args.hf_repo:
                             if args.hf_sync_minutes > 0:

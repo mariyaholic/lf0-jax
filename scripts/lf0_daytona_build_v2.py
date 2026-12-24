@@ -154,7 +154,7 @@ DECAY_SOURCES: list[dict] = [
     },
     {
         "name": "finepdfs_edu",
-        "weight": 0.20,
+        "weight": 0.200,
         "hf_path": "HuggingFaceFW/finepdfs-edu",
         "hf_name": "eng_Latn",
         "split": "train",
@@ -164,7 +164,7 @@ DECAY_SOURCES: list[dict] = [
     },
     {
         "name": "fineweb_broad",
-        "weight": 0.18,
+        "weight": 0.180,
         "hf_path": "HuggingFaceFW/fineweb",
         "hf_name": "sample-100BT",
         "split": "train",
@@ -174,7 +174,7 @@ DECAY_SOURCES: list[dict] = [
     },
     {
         "name": "pg19_narrative",
-        "weight": 0.12,
+        "weight": 0.120,
         "hf_path": "emozilla/pg19",
         "hf_name": None,
         "split": "train",
@@ -184,7 +184,7 @@ DECAY_SOURCES: list[dict] = [
     },
     {
         "name": "wikipedia_en",
-        "weight": 0.05,
+        "weight": 0.050,
         "hf_path": "wikimedia/wikipedia",
         "hf_name": "20231101.en",
         "split": "train",
@@ -194,7 +194,7 @@ DECAY_SOURCES: list[dict] = [
     },
     {
         "name": "finemath_4plus",
-        "weight": 0.03,
+        "weight": 0.025,
         "hf_path": "HuggingFaceTB/finemath",
         "hf_name": "finemath-4plus",
         "split": "train",
@@ -204,7 +204,7 @@ DECAY_SOURCES: list[dict] = [
     },
     {
         "name": "cosmopedia_v2",
-        "weight": 0.02,
+        "weight": 0.010,
         "hf_path": "HuggingFaceTB/smollm-corpus",
         "hf_name": "cosmopedia-v2",
         "split": "train",
@@ -213,8 +213,30 @@ DECAY_SOURCES: list[dict] = [
         "is_qa": False,
     },
     {
+        "name": "finephrase_math",
+        "weight": 0.010,
+        "hf_path": "HuggingFaceFW/finephrase",
+        "hf_name": "math",
+        "split": "train",
+        "text_field": "text",
+        "text_extractor": "finephrase_rollout",
+        "int_score_filter": None,
+        "is_qa": True,
+    },
+    {
+        "name": "finephrase_tutorial",
+        "weight": 0.005,
+        "hf_path": "HuggingFaceFW/finephrase",
+        "hf_name": "tutorial",
+        "split": "train",
+        "text_field": "text",
+        "text_extractor": "finephrase_rollout",
+        "int_score_filter": None,
+        "is_qa": False,
+    },
+    {
         "name": "programmatic_loop",
-        "weight": 0.05,
+        "weight": 0.020,
         "hf_path": None,
         "hf_name": None,
         "split": None,
@@ -231,9 +253,42 @@ _KEY_RE = re.compile(
     r"(?:sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
 
+_SUPERSCRIPT_MAP = {
+    "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4",
+    "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9",
+    "⁺": "+", "⁻": "-", "⁼": "=", "⁽": "(", "⁾": ")",
+    "ⁿ": "n", "ⁱ": "i",
+}
+_SUBSCRIPT_MAP = {
+    "₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4",
+    "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9",
+    "₊": "+", "₋": "-", "₌": "=", "₍": "(", "₎": ")",
+    "ₐ": "a", "ₑ": "e", "ₒ": "o", "ₓ": "x", "ₕ": "h",
+    "ₖ": "k", "ₗ": "l", "ₘ": "m", "ₙ": "n", "ₚ": "p",
+    "ₛ": "s", "ₜ": "t",
+}
+_SUP_RE = re.compile("[" + "".join(_SUPERSCRIPT_MAP.keys()) + "]+")
+_SUB_RE = re.compile("[" + "".join(_SUBSCRIPT_MAP.keys()) + "]+")
+
+
+def _canonicalize_math_unicode(text: str) -> str:
+    """Convert Unicode superscripts/subscripts before NFKC so 10⁻³ does not become 10-3."""
+    def _rep_sup(m: re.Match) -> str:
+        s = "".join(_SUPERSCRIPT_MAP[ch] for ch in m.group(0))
+        return f"^{s}" if (len(s) == 1 and s.isalnum()) else f"^({s})"
+
+    def _rep_sub(m: re.Match) -> str:
+        s = "".join(_SUBSCRIPT_MAP[ch] for ch in m.group(0))
+        return f"_{s}" if (len(s) == 1 and s.isalnum()) else f"_({s})"
+
+    out = _SUP_RE.sub(_rep_sup, text)
+    out = _SUB_RE.sub(_rep_sub, out)
+    return out
+
 
 def _clean_text(text: str) -> str:
-    txt = unicodedata.normalize("NFKC", text)
+    txt = _canonicalize_math_unicode(text)
+    txt = unicodedata.normalize("NFKC", txt)
     txt = _CTRL_RE.sub("", txt)
     return txt.strip()
 
@@ -482,8 +537,12 @@ class EvalDecontaminator:
 
 
 # ---------------------------------------------------------------------------
-# Redesigned 6-family natural-language loop-demanding generator (Astra S5)
+# 8-family independently verified state-simulator generator (Astra v2 fix)
 # ---------------------------------------------------------------------------
+
+from collections import deque as _deque
+import itertools as _itertools
+import math as _math
 
 _PEOPLE = ["Mara", "Leo", "Nia", "Tomas", "Hana", "Devon", "Sora", "Kiran", "Elena", "Owen", "Rina", "Tariq"]
 _OBJECTS = [
@@ -515,183 +574,318 @@ def _sample_hops(rng: random.Random) -> int:
     return rng.randint(4, 6)
 
 
-def _gen_multi_hop_world(rng: random.Random) -> str:
+def _gen_arithmetic_exact(rng: random.Random) -> str:
+    rep = _choose_repr(rng)
+    mode = rng.choice(["mul", "divmod", "mod", "gcd_lcm", "linear"])
+    if mode == "mul":
+        a = rng.randint(13, 987)
+        b = rng.randint(7, 349)
+        ans = a * b
+        if rep == "direct":
+            return f"Evaluate {a} * {b}. Answer: {ans}."
+        b_hi, b_lo = (b // 10) * 10, b % 10
+        return f"Compute {a} * {b}. Split {b} = {b_hi} + {b_lo}: {a * b_hi} + {a * b_lo} = {ans}. Answer: {ans}."
+    if mode == "divmod":
+        a = rng.randint(50, 999)
+        d = rng.randint(3, 47)
+        q, r = divmod(a, d)
+        assert d * q + r == a and 0 <= r < d
+        if rep == "direct":
+            return f"Divide {a} by {d}. Answer: quotient {q}, remainder {r}."
+        return f"Divide {a} by {d}. Verify {d} * {q} + {r} = {a}. Answer: quotient {q}, remainder {r}."
+    if mode == "mod":
+        a = rng.randint(10, 500)
+        b = rng.randint(10, 500)
+        m = rng.randint(5, 29)
+        ans = (a * b) % m
+        if rep == "direct":
+            return f"Find ({a} * {b}) mod {m}. Answer: {ans}."
+        return f"Reduce {a} mod {m} = {a % m} and {b} mod {m} = {b % m}. ({a % m} * {b % m}) mod {m} = {ans}. Answer: {ans}."
+    if mode == "gcd_lcm":
+        g = rng.randint(2, 18)
+        x, y = rng.randint(2, 19), rng.randint(2, 19)
+        a, b = g * x, g * y
+        ans_g = _math.gcd(a, b)
+        ans_l = _math.lcm(a, b)
+        if rng.random() < 0.5:
+            if rep == "direct":
+                return f"Compute gcd({a}, {b}). Answer: {ans_g}."
+            return f"Compute gcd({a}, {b}). Common divisor check: {a}/{ans_g}={a//ans_g}, {b}/{ans_g}={b//ans_g}. Answer: {ans_g}."
+        if rep == "direct":
+            return f"Compute lcm({a}, {b}). Answer: {ans_l}."
+        return f"Compute lcm({a}, {b}) = ({a} * {b}) / gcd({a}, {b}) = {a * b} / {ans_g} = {ans_l}. Answer: {ans_l}."
+    # linear integer: a*x + b = c
+    a = rng.randint(2, 17)
+    x = rng.randint(-15, 25)
+    b = rng.randint(-30, 40)
+    c = a * x + b
+    if rep == "direct":
+        return f"Solve for integer x: {a}x + ({b}) = {c}. Answer: {x}."
+    return f"Solve {a}x + ({b}) = {c}. Subtract {b}: {a}x = {c - b}. Divide by {a}: x = {x}. Answer: {x}."
+
+
+def _gen_multi_hop_world_sim(rng: random.Random) -> str:
+    """Explicit loc + inside containment simulator guaranteeing 100% consistent answers."""
     hops = _sample_hops(rng)
     rep = _choose_repr(rng)
     obj = rng.choice(_OBJECTS)
-    containers = rng.sample(_CONTAINERS, k=min(len(_CONTAINERS), max(2, hops)))
-    people = rng.sample(_PEOPLE, k=min(len(_PEOPLE), max(3, hops + 1)))
-    start_place, end_place = rng.sample(_PLACES, k=2)
-    extra_place = rng.choice([p for p in _PLACES if p not in {start_place, end_place}])
+    n_cont = min(len(_CONTAINERS), max(1, hops))
+    containers = rng.sample(_CONTAINERS, k=n_cont)
+    people = rng.sample(_PEOPLE, k=min(len(_PEOPLE), max(3, hops + 2)))
+    places = rng.sample(_PLACES, k=min(len(_PLACES), 3))
+    start_place = places[0]
+    end_place = places[1]
+    extra_place = places[2]
 
-    sents = [f"{people[0]} placed the {obj} inside the {containers[0]} in the {start_place}."]
-    chain = [obj] + containers[: max(1, hops - 1)]
-    final_loc = end_place
+    inside: dict[str, str | None] = {obj: None}
+    loc: dict[str, str] = {}
+
+    def _root_room(item: str) -> str:
+        cur = item
+        visited = set()
+        while inside.get(cur) is not None:
+            if cur in visited:
+                raise RuntimeError("Cycle in containment simulator")
+            visited.add(cur)
+            cur = inside[cur]  # type: ignore[assignment]
+        return loc[cur]
+
+    def _put_inside(item: str, container: str) -> None:
+        inside[item] = container
+        loc.pop(item, None)
+
+    def _move_to_room(item: str, room: str) -> None:
+        # Carrying an item directly detaches it from any outer container; any contents inside it stay inside it.
+        inside[item] = None
+        loc[item] = room
+
+    c0 = containers[0]
+    inside[c0] = None
+    loc[c0] = start_place
+    _put_inside(obj, c0)
+    sents = [f"{people[0]} placed the {obj} inside the {c0} in the {start_place}."]
+
+    outer_chain = [c0]
     for h in range(1, hops):
         actor = people[h % len(people)]
-        if h == hops - 1:
-            sents.append(f"{actor} carried the {chain[h - 1]} into the {end_place}.")
+        if h < len(containers) and rng.random() < 0.65:
+            new_c = containers[h]
+            prev_c = outer_chain[-1]
+            inside[new_c] = None
+            loc[new_c] = _root_room(prev_c)
+            _put_inside(prev_c, new_c)
+            outer_chain.append(new_c)
+            sents.append(f"{actor} placed the {prev_c} inside the {new_c}.")
         else:
-            sents.append(f"{actor} tucked the {chain[h - 1]} inside the {chain[h]}.")
-    # Optional counterfactual intervention on 40% of examples
+            # Move current outermost container (carrying obj transitively) or detach obj itself.
+            if rng.random() < 0.70:
+                target = outer_chain[-1]
+            else:
+                target = obj
+            dst = end_place if _root_room(target) != end_place else extra_place
+            _move_to_room(target, dst)
+            sents.append(f"{actor} carried the {target} into the {dst}.")
+
     if rng.random() < 0.40:
         actor = people[-1]
-        sents.append(f"Later, {actor} moved the {chain[-1]} from the {end_place} to the {extra_place}.")
-        final_loc = extra_place
+        # Move whatever currently holds obj (or obj itself if detached) to a new room.
+        holder = obj
+        while inside.get(holder) is not None:
+            holder = inside[holder]  # type: ignore[assignment]
+        cur_r = loc[holder]
+        dst = extra_place if cur_r != extra_place else start_place
+        _move_to_room(holder, dst)
+        sents.append(f"Later, {actor} moved the {holder} from the {cur_r} to the {dst}.")
+
+    final_loc = _root_room(obj)
+    narrative = " ".join(sents)
+    assert final_loc in narrative, f"Simulator answer {final_loc!r} absent from narrative: {narrative}"
+
+    holder = obj
+    chain_desc = [obj]
+    while inside.get(holder) is not None:
+        holder = inside[holder]  # type: ignore[assignment]
+        chain_desc.append(holder)
+    chain_desc.append(final_loc)
+
     if rep == "direct":
         sents.append(f"Question: Where is the {obj} now? Answer: {final_loc}.")
     elif rep == "compact":
-        sents.append(
-            f"Question: Where is the {obj} now? Since the {obj} stayed with the {chain[-1]}, Answer: {final_loc}."
-        )
+        if len(chain_desc) > 2:
+            sents.append(
+                f"Question: Where is the {obj} now? Since the {obj} is inside the {chain_desc[-2]} in the {final_loc}, Answer: {final_loc}."
+            )
+        else:
+            sents.append(f"Question: Where is the {obj} now? The {obj} was placed in the {final_loc}, Answer: {final_loc}.")
     else:
-        sents.append(f"Trace: {' -> '.join(chain)} -> {final_loc}. Answer: {final_loc}.")
+        sents.append(f"Trace: {' -> '.join(chain_desc)}. Answer: {final_loc}.")
     return " ".join(sents)
 
 
-def _gen_counterfactual_science(rng: random.Random) -> str:
-    rep = _choose_repr(rng)
-    templates = [
-        (
-            "In a sealed greenhouse, sunlight warms the air while dry soil limits evaporation.",
-            "Suppose a shade cloth blocks most sunlight while the soil stays wet.",
-            "air temperature drops and transpiration slows",
-            "less radiant energy enters the greenhouse",
-        ),
-        (
-            "A copper wire connects a battery to a single bulb in a closed loop.",
-            "Suppose a second identical bulb is wired in series into the same loop.",
-            "each bulb becomes dimmer because total resistance doubles",
-            "series resistance adds together",
-        ),
-        (
-            "Ice cubes float in a glass of fresh water kept at room temperature.",
-            "Suppose the room warms by ten degrees Celsius before all ice melts.",
-            "the water stays near zero Celsius until the ice finishes melting",
-            "added heat goes into the latent heat of fusion",
-        ),
-        (
-            "A heavy iron ball and a small wooden block rest on a smooth ramp.",
-            "Suppose the ramp surface is coated with coarse sandpaper.",
-            "friction increases and both objects accelerate more slowly",
-            "rough surfaces oppose sliding motion",
-        ),
-        (
-            "Green pond plants release oxygen bubbles when bright light reaches them.",
-            "Suppose opaque cardboard covers the tank for an entire afternoon.",
-            "oxygen release drops sharply as photosynthesis halts",
-            "light drives the light-dependent stage of photosynthesis",
-        ),
-    ]
-    setup, interv, outcome, reason = rng.choice(templates)
-    tag = rng.choice(["Trial A", "Observation", "Case study", "Lab note"])
-    if rep == "direct":
-        return f"{tag}: {setup} {interv} Expected outcome: {outcome}."
-    if rep == "compact":
-        return f"{tag}: {setup} {interv} Because {reason}, {outcome}."
-    return f"{tag}: {setup} Intervention: {interv} Mechanism: {reason}. Conclusion: {outcome}."
-
-
-def _gen_temporal_procedural(rng: random.Random) -> str:
+def _gen_temporal_ordering(rng: random.Random) -> str:
     rep = _choose_repr(rng)
     person = rng.choice(_PEOPLE)
-    hours = sorted(rng.sample(range(8, 20), k=rng.randint(3, 5)))
+    k = rng.randint(3, 5)
+    times = sorted(set((rng.randint(7, 20), rng.choice([0, 15, 30, 45])) for _ in range(k + 4)))
+    chosen_t = sorted(rng.sample(times, k=k))
     events = rng.sample(
         [
             "washed the dishes", "checked the thermostat", "repaired the bicycle chain",
             "sorted the receipts", "watered the herbs", "packed the rain jacket",
             "labeled the storage jars", "swept the doorway", "updated the logbook",
+            "tested the battery", "calibrated the scale",
         ],
-        k=len(hours),
+        k=k,
     )
+    pairs = list(zip(chosen_t, events))
+    shuffled = list(pairs)
+    rng.shuffle(shuffled)
     lines = [f"Schedule log for {person}:"]
-    pairs = list(zip(hours, events))
-    rng.shuffle(pairs)
-    for hr, ev in pairs:
-        lines.append(f"At {hr}:00, {person} {ev}.")
-    ordered = sorted(pairs, key=lambda x: x[0])
-    target_idx = rng.randint(1, len(ordered) - 1)
-    prev_ev = ordered[target_idx - 1][1]
-    cur_ev = ordered[target_idx][1]
-    if rep == "direct":
-        lines.append(f"Question: Which task happened right before {person} {cur_ev}? Answer: {prev_ev}.")
-    elif rep == "compact":
-        lines.append(
-            f"Question: Which task happened right before {person} {cur_ev}? "
-            f"Ordering by hour puts {ordered[target_idx - 1][0]}:00 before {ordered[target_idx][0]}:00, so: {prev_ev}."
-        )
+    for (hr, mn), ev in shuffled:
+        lines.append(f"At {hr:02d}:{mn:02d}, {person} {ev}.")
+    qtype = rng.choice(["before", "after", "earliest", "latest"])
+    if qtype == "before":
+        idx = rng.randint(1, k - 1)
+        ans = pairs[idx - 1][1]
+        cur = pairs[idx][1]
+        q = f"Which task happened right before {person} {cur}?"
+    elif qtype == "after":
+        idx = rng.randint(0, k - 2)
+        ans = pairs[idx + 1][1]
+        cur = pairs[idx][1]
+        q = f"Which task happened right after {person} {cur}?"
+    elif qtype == "earliest":
+        ans = pairs[0][1]
+        q = f"Which task did {person} perform earliest?"
     else:
-        seq = "; ".join(f"{h}:00 {e}" for h, e in ordered)
-        lines.append(f"Chronological order: {seq}. Preceding {cur_ev}: {prev_ev}.")
+        ans = pairs[-1][1]
+        q = f"Which task did {person} perform latest?"
+    if rep == "direct":
+        lines.append(f"Question: {q} Answer: {ans}.")
+    elif rep == "compact":
+        seq = ", ".join(f"{h:02d}:{m:02d}" for (h, m), _ in pairs)
+        lines.append(f"Question: {q} Sorted times ({seq}) give: {ans}. Answer: {ans}.")
+    else:
+        seq = "; ".join(f"{h:02d}:{m:02d} {e}" for (h, m), e in pairs)
+        lines.append(f"Chronological order: {seq}. Answer: {ans}.")
     return " ".join(lines)
 
 
-def _gen_coreference_pairs(rng: random.Random) -> str:
+def _gen_graph_paths(rng: random.Random) -> str:
     rep = _choose_repr(rng)
-    p1, p2 = rng.sample(_PEOPLE, k=2)
-    scenarios = [
-        ("the wooden crate was too heavy for", "the wooden crate was too light for", "carried it effortlessly", "needed help lifting it"),
-        ("the hallway door remained locked because", "the hallway door swung open because", "forgot the brass key", "unlocked it early"),
-        ("the radio stayed silent until", "the radio crackled loudly after", "replaced the worn fuse", "dropped the battery pack"),
-        ("the stew tasted bland so", "the stew tasted overly salty so", "added another pinch of thyme", "poured in plain water"),
-    ]
-    a_clause, b_clause, a_end, b_end = rng.choice(scenarios)
-    if rng.random() < 0.5:
-        clause, other_act, winner = a_clause, a_end, p2
-        ctx = f"{p1} tried moving ahead, but {clause} {p2}; {p2} {other_act}."
-    else:
-        clause, other_act, winner = b_clause, b_end, p1
-        ctx = f"{p1} stepped up first, and {clause} {p2}; {p1} {other_act}."
-    if rep == "direct":
-        return f"{ctx} Who acted last? {winner}."
-    if rep == "compact":
-        return f"{ctx} The final clause names {winner} as the actor who {other_act}."
-    return f"Context: {ctx} Resolution: match the predicate '{other_act}' to its subject -> {winner}."
-
-
-def _gen_delayed_retrieval(rng: random.Random) -> str:
-    rep = _choose_repr(rng)
-    person = rng.choice(_PEOPLE)
-    obj = rng.choice(_OBJECTS)
-    code = f"{rng.choice('ABCDEFGHJKMNPQRSTUV')}{rng.randint(10, 99)}"
-    place = rng.choice(_PLACES)
-    distractors = rng.sample(
-        [
-            "Rain tapped steadily against the narrow windowpanes while traffic hummed down the avenue.",
-            "Two neighbors traded advice about pruning tomato vines before dusk settled over the block.",
-            "A delivery bicycle rattled past the corner bakery carrying crates of warm sourdough.",
-            "Clouds drifted eastward, briefly dimming the reflection across the shallow courtyard fountain.",
-            "The clock above the desk ticked loudly as pages fluttered beneath a slow ceiling fan.",
-        ],
-        k=3,
-    )
-    anchor = f"Earlier that morning, {person} recorded shelf code {code} for the {obj} kept in the {place}."
-    body = " ".join([anchor] + distractors)
-    if rep == "direct":
-        return f"{body} What shelf code belongs to the {obj}? {code}."
-    if rep == "compact":
-        return f"{body} Returning to {person}'s morning note for the {obj}, the shelf code is {code}."
-    return f"{body} Retrieve entity={obj}, owner={person}, place={place} -> code={code}."
-
-
-def _gen_formal_verify(rng: random.Random) -> str:
-    rep = _choose_repr(rng)
-    if rng.random() < 0.50:
-        # Arithmetic verification (exact)
-        a = rng.randint(13, 987)
-        b = rng.randint(7, 349)
-        if rng.random() < 0.5:
-            ans = a * b
-            if rep == "direct":
-                return f"Evaluate {a} times {b}. Answer: {ans}."
-            return f"Compute {a} * {b}. Split {b} into {(b // 10) * 10} and {b % 10}: {a * ((b // 10) * 10)} + {a * (b % 10)} = {ans}."
-        d = rng.randint(3, 43)
-        q, r = divmod(a, d)
+    n = rng.randint(5, 8)
+    nodes = [chr(ord("A") + i) for i in range(n)]
+    directed = rng.random() < 0.50
+    adj: dict[str, set[str]] = {u: set() for u in nodes}
+    edges: list[tuple[str, str]] = []
+    # Build a random sparse graph
+    all_pairs = [(u, v) for u in nodes for v in nodes if u != v and (directed or u < v)]
+    rng.shuffle(all_pairs)
+    m = rng.randint(n - 1, min(len(all_pairs), n + 4))
+    for u, v in all_pairs[:m]:
+        edges.append((u, v))
+        adj[u].add(v)
+        if not directed:
+            adj[v].add(u)
+    src, dst = rng.sample(nodes, 2)
+    q = _deque([(src, 0)])
+    dist: dict[str, int] = {src: 0}
+    while q:
+        u, d = q.popleft()
+        for v in sorted(adj[u]):
+            if v not in dist:
+                dist[v] = d + 1
+                q.append((v, d + 1))
+    e_str = ", ".join(f"{u}->{v}" if directed else f"{u}-{v}" for u, v in edges)
+    gtype = "directed" if directed else "undirected"
+    if dst in dist:
+        ans = str(dist[dst])
         if rep == "direct":
-            return f"Divide {a} by {d}. Answer: quotient {q}, remainder {r}."
-        return f"Divide {a} by {d}. Check {d} * {q} + {r} = {a}. Answer: quotient {q}, remainder {r}."
+            return f"In the {gtype} graph with edges {e_str}, what is the shortest path length from {src} to {dst}? Answer: {ans}."
+        return f"In the {gtype} graph with edges {e_str}, BFS from {src} reaches {dst} in {ans} edge(s). Answer: {ans}."
+    if rep == "direct":
+        return f"In the {gtype} graph with edges {e_str}, is {dst} reachable from {src}? Answer: no."
+    return f"In the {gtype} graph with edges {e_str}, BFS from {src} visits {sorted(dist.keys())} and never reaches {dst}. Answer: no."
 
-    # Balanced / unbalanced brackets: strictly 50% valid, 50% invalid
+
+def _gen_recurrence_state(rng: random.Random) -> str:
+    rep = _choose_repr(rng)
+    steps = rng.randint(3, 6)
+    if rng.random() < 0.60:
+        p = rng.randint(2, 4)
+        q = rng.randint(-5, 9)
+        a = rng.randint(1, 7)
+        seq = [a]
+        for _ in range(steps):
+            seq.append(p * seq[-1] + q)
+        rule = f"a(k+1) = {p}*a(k) + ({q})"
+        if rep == "direct":
+            return f"Given a(0) = {seq[0]} and {rule}, compute a({steps}). Answer: {seq[-1]}."
+        trace = ", ".join(f"a({i})={v}" for i, v in enumerate(seq))
+        return f"Given a(0) = {seq[0]} and {rule}: {trace}. Answer: {seq[-1]}."
+    c1 = rng.randint(1, 3)
+    c2 = rng.randint(-2, 3)
+    if c2 == 0:
+        c2 = 1
+    a0, a1 = rng.randint(1, 5), rng.randint(1, 6)
+    seq = [a0, a1]
+    for _ in range(steps - 1):
+        seq.append(c1 * seq[-1] + c2 * seq[-2])
+    rule = f"a(k) = {c1}*a(k-1) + ({c2})*a(k-2)"
+    if rep == "direct":
+        return f"Given a(0) = {a0}, a(1) = {a1}, and {rule}, compute a({steps}). Answer: {seq[steps]}."
+    trace = ", ".join(f"a({i})={v}" for i, v in enumerate(seq[: steps + 1]))
+    return f"Given a(0) = {a0}, a(1) = {a1}, and {rule}: {trace}. Answer: {seq[steps]}."
+
+
+def _gen_logic_csp(rng: random.Random) -> str:
+    """3- or 4-person linear ranking puzzle verified to have exactly one solution."""
+    rep = _choose_repr(rng)
+    k = rng.choice([3, 4])
+    names = rng.sample(_PEOPLE, k=k)
+    truth = list(names)
+    rng.shuffle(truth)
+    pos = {nm: i for i, nm in enumerate(truth)}
+
+    candidates: list[tuple[str, object]] = []
+    for a in names:
+        for b in names:
+            if a == b:
+                continue
+            if pos[a] < pos[b]:
+                candidates.append((f"{a} finished before {b}", lambda p, x=a, y=b: p[x] < p[y]))
+            if pos[a] == pos[b] - 1:
+                candidates.append((f"{a} finished immediately before {b}", lambda p, x=a, y=b: p[x] == p[y] - 1))
+    for nm, i in pos.items():
+        if i == 0:
+            candidates.append((f"{nm} did not finish last", lambda p, x=nm: p[x] < k - 1))
+        if i == k - 1:
+            candidates.append((f"{nm} did not finish first", lambda p, x=nm: p[x] > 0))
+    rng.shuffle(candidates)
+
+    chosen_clues: list[str] = []
+    chosen_fns: list[object] = []
+    for text, fn in candidates:
+        chosen_clues.append(text)
+        chosen_fns.append(fn)
+        sols = [
+            perm for perm in _itertools.permutations(names)
+            if all(f({nm: idx for idx, nm in enumerate(perm)}) for f in chosen_fns)
+        ]
+        if len(sols) == 1:
+            break
+    else:
+        return _gen_arithmetic_exact(rng)
+
+    ans_list = ", ".join(truth)
+    clues_txt = "; ".join(chosen_clues)
+    if rep == "direct":
+        return f"Rank {', '.join(names)} from first to last using these clues: {clues_txt}. Answer: {ans_list}."
+    return f"Rank {', '.join(names)} from first to last. Clues: {clues_txt}. Unique valid order: {ans_list}. Answer: {ans_list}."
+
+
+def _gen_brackets_formal(rng: random.Random) -> str:
+    rep = _choose_repr(rng)
     pairs = {"(": ")", "[": "]", "{": "}"}
     opens = list(pairs.keys())
     depth = rng.randint(2, 4)
@@ -707,13 +901,11 @@ def _gen_formal_verify(rng: random.Random) -> str:
     while stack:
         tokens.append(stack.pop())
 
-    make_invalid = rng.random() < 0.50
-    if make_invalid and len(tokens) >= 4:
+    if rng.random() < 0.50 and len(tokens) >= 4:
         mode = rng.choice(["flip", "drop", "extra"])
         idx = rng.randrange(len(tokens))
         if mode == "flip":
-            alts = [c for c in "()[]{}" if c != tokens[idx]]
-            tokens[idx] = rng.choice(alts)
+            tokens[idx] = rng.choice([c for c in "()[]{}" if c != tokens[idx]])
         elif mode == "drop":
             del tokens[idx]
         else:
@@ -738,17 +930,60 @@ def _gen_formal_verify(rng: random.Random) -> str:
     if rep == "direct":
         return f"Check whether bracket sequence {seq} is balanced. Valid: {valid}."
     if valid:
-        return f"Check bracket sequence {seq}. Every opener matches in order. Valid: True."
-    return f"Check bracket sequence {seq}. Mismatch detected at position {fail_pos}. Valid: False."
+        return f"Check bracket sequence {seq}. Every opener matches in LIFO order. Valid: True."
+    return f"Check bracket sequence {seq}. First mismatch at position {fail_pos}. Valid: False."
+
+
+def _gen_coref_delayed(rng: random.Random) -> str:
+    """Unambiguous entity-attribute retrieval and explicit subject attribution."""
+    rep = _choose_repr(rng)
+    if rng.random() < 0.60:
+        person = rng.choice(_PEOPLE)
+        obj = rng.choice(_OBJECTS)
+        code = f"{rng.choice('ABCDEFGHJKMNPQRSTUV')}{rng.randint(10, 99)}"
+        place = rng.choice(_PLACES)
+        distractors = rng.sample(
+            [
+                "Rain tapped steadily against the narrow windowpanes while traffic hummed down the avenue.",
+                "Two neighbors traded advice about pruning tomato vines before dusk settled over the block.",
+                "A delivery bicycle rattled past the corner bakery carrying crates of warm sourdough.",
+                "Clouds drifted eastward, briefly dimming the reflection across the shallow courtyard fountain.",
+                "The clock above the desk ticked loudly as pages fluttered beneath a slow ceiling fan.",
+            ],
+            k=3,
+        )
+        anchor = f"Earlier that morning, {person} recorded shelf code {code} for the {obj} kept in the {place}."
+        body = " ".join([anchor] + distractors)
+        if rep == "direct":
+            return f"{body} What shelf code belongs to the {obj}? Answer: {code}."
+        return f"{body} Returning to {person}'s morning note for the {obj}, the shelf code is {code}. Answer: {code}."
+
+    p1, p2 = rng.sample(_PEOPLE, k=2)
+    verb_pairs = [
+        ("calibrated the pressure gauge", "logged the final reading"),
+        ("repaired the broken latch", "painted the window frame"),
+        ("checked the coolant level", "tightened the belt bolt"),
+        ("sorted the lab slides", "archived the experiment folder"),
+    ]
+    v1, v2 = rng.choice(verb_pairs)
+    ask_first = rng.random() < 0.50
+    actor = p1 if ask_first else p2
+    action = v1 if ask_first else v2
+    ctx = f"{p1} {v1}, and shortly afterward {p2} {v2}."
+    if rep == "direct":
+        return f"{ctx} Who {action}? Answer: {actor}."
+    return f"{ctx} Matching predicate '{action}' to its grammatical subject identifies {actor}. Answer: {actor}."
 
 
 _PROG_FAMILIES = [
-    ("multi_hop_world", 0.24, _gen_multi_hop_world),
-    ("counterfactual_science", 0.20, _gen_counterfactual_science),
-    ("temporal_procedural", 0.16, _gen_temporal_procedural),
-    ("coreference_pairs", 0.16, _gen_coreference_pairs),
-    ("delayed_retrieval", 0.12, _gen_delayed_retrieval),
-    ("formal_verify", 0.12, _gen_formal_verify),
+    ("arithmetic_exact", 0.20, _gen_arithmetic_exact),
+    ("multi_hop_world_sim", 0.15, _gen_multi_hop_world_sim),
+    ("temporal_ordering", 0.15, _gen_temporal_ordering),
+    ("graph_paths", 0.15, _gen_graph_paths),
+    ("recurrence_state", 0.10, _gen_recurrence_state),
+    ("logic_csp", 0.10, _gen_logic_csp),
+    ("brackets_formal", 0.05, _gen_brackets_formal),
+    ("coref_delayed", 0.10, _gen_coref_delayed),
 ]
 
 
@@ -761,7 +996,6 @@ def iter_programmatic_loop_docs(seed: int, skip_docs: int = 0):
     emitted = 0
 
     while True:
-        # Compose 2-3 unique task items per packed document.
         chosen_parts: list[str] = []
         attempts = 0
         while len(chosen_parts) < 2 and attempts < 12:
@@ -1096,12 +1330,14 @@ def _iter_jsonl_texts(jsonl_path: Path, skip_rows: int = 0):
 def _open_hf_stream(spec: dict, seed: int, skip_rows: int = 0):
     from datasets import load_dataset
 
+    print(f"[HF STREAM] Opening {spec['name']} ({spec['hf_path']}/{spec['hf_name']})...", flush=True)
     kwargs = {"split": spec["split"], "streaming": True}
     if spec["hf_name"] is not None:
         ds = load_dataset(spec["hf_path"], spec["hf_name"], **kwargs)
     else:
         ds = load_dataset(spec["hf_path"], **kwargs)
     field = spec["text_field"]
+    extractor = spec.get("text_extractor")
     score_flt = spec.get("int_score_filter")
     skipped = 0
     for row in ds:
@@ -1118,6 +1354,19 @@ def _open_hf_stream(spec: dict, seed: int, skip_rows: int = 0):
                 continue
             if op == "ge" and sc_i < thr:
                 continue
+        if extractor == "finephrase_rollout":
+            rr = row.get("rollout_results") or []
+            picked = ""
+            if isinstance(rr, list):
+                for item in rr:
+                    if isinstance(item, dict) and item.get("finish_reason") == "stop":
+                        txt = item.get("text")
+                        if isinstance(txt, str) and txt.strip():
+                            picked = txt
+                            break
+            if picked:
+                yield (picked, str(row.get("url") or ""))
+            continue
         val = row.get(field)
         if isinstance(val, str) and val:
             yield val
@@ -1187,7 +1436,33 @@ def _build_source_plan(args: argparse.Namespace) -> list[dict]:
                 s["weight"] = 0.12
             new_base.append(s)
         base = new_base
-    if args.deepseek_jsonl is not None:
+    if args.split == "decay":
+        # Explicit fixed-budget slots; zero proportional tax on the 900M general core.
+        if args.deepseek_jsonl is not None:
+            base.append({
+                "name": "deepseek_synth",
+                "weight": 0.020,
+                "hf_path": None,
+                "hf_name": None,
+                "split": None,
+                "text_field": "text",
+                "int_score_filter": None,
+                "is_qa": True,
+                "jsonl_path": str(args.deepseek_jsonl),
+            })
+        if args.research_jsonl is not None:
+            base.append({
+                "name": "research_2026_distill",
+                "weight": 0.010,
+                "hf_path": None,
+                "hf_name": None,
+                "split": None,
+                "text_field": "text",
+                "int_score_filter": None,
+                "is_qa": True,
+                "jsonl_path": str(args.research_jsonl),
+            })
+    elif args.deepseek_jsonl is not None:
         share = max(0.0, min(0.25, float(args.deepseek_share)))
         scale = 1.0 - share
         for s in base:
@@ -1203,6 +1478,9 @@ def _build_source_plan(args: argparse.Namespace) -> list[dict]:
             "is_qa": False,
             "jsonl_path": str(args.deepseek_jsonl),
         })
+    if args.only_sources:
+        allow = {x.strip() for x in args.only_sources.split(",") if x.strip()}
+        base = [s for s in base if s["name"] in allow]
     return base
 
 
@@ -1321,16 +1599,33 @@ def _write_and_publish_shard(
 
 def _run_smoke_test(work_dir: Path, args: argparse.Namespace) -> int:
     print("=== RUNNING OFFLINE SMOKE TEST (ASTRA-HARDENED V2) ===", flush=True)
-    # 1. Verify redesigned 6-family generator (valid AND invalid brackets, >=50% implicit direct answers)
+    # 1. Verify math-safe pre-NFKC canonicalization + 8-family verified state-simulator generator
+    assert _clean_text("10⁻³") == "10^(-3)", _clean_text("10⁻³")
+    assert _clean_text("x² + y² = z²") == "x^2 + y^2 = z^2", _clean_text("x² + y² = z²")
+    assert _clean_text("a₁ = 7") == "a_1 = 7", _clean_text("a₁ = 7")
+
+    sim_rng = random.Random(202604)
+    for _ in range(500):
+        item = _gen_multi_hop_world_sim(sim_rng)
+        sep = "Question:" if "Question:" in item else "Trace:"
+        q_split = item.split(sep, 1)
+        assert len(q_split) == 2 and "Answer: " in item, f"Bad format: {item!r}"
+        ctx = q_split[0]
+        ans = item.rsplit("Answer: ", 1)[1].rstrip(".")
+        assert ans in ctx, f"Unmentioned room answer {ans!r} in {item!r}"
+
     gen = iter_programmatic_loop_docs(seed=2026, skip_docs=0)
-    sample_docs = [next(gen) for _ in range(120)]
+    sample_docs = [next(gen) for _ in range(160)]
     joined = "\n".join(sample_docs)
     n_valid = joined.count("Valid: True")
     n_invalid = joined.count("Valid: False")
-    n_direct = sum(1 for d in sample_docs if ("Answer:" in d or "Expected outcome:" in d or "Valid:" in d))
+    n_direct = sum(1 for d in sample_docs if ("Answer:" in d or "Valid:" in d))
     assert n_valid > 0 and n_invalid > 0, f"Bracket generator missing class: valid={n_valid}, invalid={n_invalid}"
-    assert n_direct >= 60, f"Expected >=50% direct-conclusion docs, got {n_direct}/120"
-    print(f"[SMOKE 1/4 OK] 6-family generator: valid_brackets={n_valid} invalid_brackets={n_invalid} direct_docs={n_direct}/120", flush=True)
+    assert n_direct >= 80, f"Expected >=50% direct-conclusion docs, got {n_direct}/160"
+    print(
+        f"[SMOKE 1/4 OK] math_unicode + 500/500 world_sim verified | valid_brackets={n_valid} invalid_brackets={n_invalid} direct_docs={n_direct}/160",
+        flush=True,
+    )
 
     # 2. Verify EvalDecontaminator catches planted WT103/LAMBADA/ARC/SciQ matches and passes clean prose
     dec = EvalDecontaminator()
@@ -1431,6 +1726,8 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=202604)
     parser.add_argument("--use-dclm", action="store_true")
     parser.add_argument("--deepseek-jsonl", type=Path, default=None)
+    parser.add_argument("--research-jsonl", type=Path, default=None)
+    parser.add_argument("--only-sources", type=str, default=None, help="Optional comma-separated source names to build")
     parser.add_argument("--deepseek-share", type=float, default=0.10)
     parser.add_argument("--skip-decontam", action="store_true")
     parser.add_argument("--allow-partial", action="store_true")
@@ -1519,7 +1816,7 @@ def main() -> int:
         print(f"[SOURCE START] {name} | rem={rem_budget:,} (skip_rows={src_state['rows_seen']:,})", flush=True)
         if name == "programmatic_loop":
             doc_iter = iter_programmatic_loop_docs(args.seed + 17, skip_docs=src_state["rows_seen"])
-        elif name == "deepseek_synth":
+        elif name in ("deepseek_synth", "research_2026_distill"):
             doc_iter = _iter_jsonl_texts(Path(spec["jsonl_path"]), skip_rows=src_state["rows_seen"])
         else:
             doc_iter = _open_hf_stream(spec, args.seed, skip_rows=src_state["rows_seen"])
@@ -1561,8 +1858,16 @@ def main() -> int:
                     break
 
         try:
-            for raw_text in doc_iter:
+            for raw_item in doc_iter:
                 src_state["rows_seen"] += 1
+                url_key = ""
+                if isinstance(raw_item, tuple):
+                    raw_text, url_key = raw_item
+                else:
+                    raw_text = raw_item
+                if url_key and bloom.check_and_add_key(f"url:{url_key}"):
+                    st["dups"] += 1
+                    continue
                 txt = _clean_text(raw_text)
                 if len(txt) < 120:
                     st["short"] += 1
