@@ -585,6 +585,8 @@ def main() -> int:
     p.add_argument("--concurrency", type=int, default=8)
     p.add_argument("--max-tokens", type=int, default=768)
     p.add_argument("--target-tokens", type=int, default=50_000_000)
+    p.add_argument("--max-docs", type=int, default=0, help="Stop cleanly once total accepted docs reaches this count (0 = unlimited)")
+    p.add_argument("--max-consecutive-errors", type=int, default=15, help="Stop cleanly after this many consecutive failed requests (0 = unlimited)")
     p.add_argument("--max-usd", type=float, default=0.0, help="0 = no USD stop (subscription/free mode)")
     p.add_argument("--seed-limit", type=int, default=120_000)
     p.add_argument("--off-peak-only", action="store_true")
@@ -622,10 +624,21 @@ def main() -> int:
         f"hf_repo={args.hf_repo or 'none'} | resumed={r_acc} docs ({r_out:,} out_tok)",
         flush=True,
     )
+    if args.max_docs > 0 and r_acc >= args.max_docs:
+        print(f"[SYNTH] Already at max_docs={args.max_docs} (resumed={r_acc}); exiting cleanly.", flush=True)
+        return 0
 
     router = TierRouter(has_fallback=use_fallback, go_probe_seconds=max(60.0, args.go_probe_minutes * 60.0))
     lock = threading.Lock()
-    state = {"in_tok": r_in, "out_tok": r_out, "usd": r_usd, "accepted": r_acc, "rejected": 0, "stop": False}
+    state = {
+        "in_tok": r_in,
+        "out_tok": r_out,
+        "usd": r_usd,
+        "accepted": r_acc,
+        "rejected": 0,
+        "consecutive_errors": 0,
+        "stop": False,
+    }
 
     def _handle_stop(_signum, _frame):
         with lock:
@@ -645,12 +658,13 @@ def main() -> int:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     print(
         f"Streaming seeds lazily (limit={args.seed_limit:,}, target={args.target_tokens:,} tok, "
-        f"conc={args.concurrency}, hf_sync_every={args.hf_sync_every}, hf_sync_minutes={args.hf_sync_minutes})...",
+        f"max_docs={args.max_docs}, conc={args.concurrency}, hf_sync_every={args.hf_sync_every}, "
+        f"hf_sync_minutes={args.hf_sync_minutes})...",
         flush=True,
     )
 
     def _call_with_retry(sys_prompt: str, passage: str):
-        max_retries = 5
+        max_retries = 2 if args.provider == "opencode-free" else 5
         for attempt in range(max_retries):
             tier, is_probe = router.pick_tier()
             use_free = (tier == "fallback") or (args.provider == "opencode-free")
@@ -690,7 +704,10 @@ def main() -> int:
                         router.record_primary_quota_hit(retry_after_s=retry_after)
                         continue
                 if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                    sleep_s = max(retry_after, min(60.0, (2.0 ** attempt) + random.random()))
+                    if args.provider == "opencode-free" and exc.code == 429:
+                        sleep_s = max(retry_after, 3.0)
+                    else:
+                        sleep_s = max(retry_after, min(60.0, (2.0 ** attempt) + random.random()))
                     time.sleep(sleep_s)
                     continue
                 if exc.code == 400 and "thinking" in body.lower():
@@ -748,12 +765,19 @@ def main() -> int:
                     res = fut.result()
                 except Exception as exc:
                     print(f"[WARN] Request failed: {exc}", flush=True)
+                    with lock:
+                        state["consecutive_errors"] += 1
+                        ce = state["consecutive_errors"]
+                        if args.max_consecutive_errors > 0 and ce >= args.max_consecutive_errors:
+                            state["stop"] = True
+                            print(f"[SYNTH] Reached {ce} consecutive request errors; stopping cleanly.", flush=True)
                     continue
                 if res is None:
                     continue
                 idx, fam, final_txt, in_t, out_t, cost, ok, reason, used_mod = res
                 sync_snap = None
                 with lock:
+                    state["consecutive_errors"] = 0
                     state["in_tok"] += in_t
                     state["out_tok"] += out_t
                     state["usd"] += cost
@@ -783,7 +807,8 @@ def main() -> int:
                         state["rejected"] += 1
                     hit_tok = state["out_tok"] >= args.target_tokens
                     hit_usd = (args.max_usd > 0.0 and state["usd"] >= args.max_usd)
-                    if hit_tok or hit_usd:
+                    hit_docs = (args.max_docs > 0 and state["accepted"] >= args.max_docs)
+                    if hit_tok or hit_usd or hit_docs:
                         state["stop"] = True
                     total_done = (state["accepted"] - r_acc) + state["rejected"]
                     if total_done == 1 or total_done % 25 == 0:
