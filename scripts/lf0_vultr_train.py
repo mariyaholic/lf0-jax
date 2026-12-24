@@ -1,27 +1,37 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Headless multi-GPU Vultr JAX trainer for lf0 A2-GALEFORCE (1C 99.4M / 1A 159.8M).
+"""Headless multi-GPU/TPU JAX trainer for lf0 A2-GALEFORCE (1C 99.4M / 1A 159.8M).
 
-Supports 1x L40S, 1x A40, 1x A100, 1x GH200, and 2x/4x/8x multi-GPU data parallelism
-with Muon+AdamW (or AdamW control), optional 1C->1A in-place width growth, /dev/shm
-RAM shard caching, hardware auto-tuning, C3-GALEFORCE with family-weighted head
-entropy, budget/hour hard stops, SIGTERM/SIGINT graceful checkpointing, and periodic
-Modal volume sync.
+Supports NVIDIA (T4, A16, L4, A40, L40S, A100, H100, GH200, H200, B200), AMD Instinct
+(MI300X, MI325X, MI355X via XLA ROCm backend), and Google TPUs (v5e-1, v5e-8, v6e-1).
+
+Features:
+- Direct private Hugging Face v2 corpus loading (hf:// paths, parallel download, size + optional SHA-256 verification)
+- Stratified token-proportional v2/decay sampling (zero C3 drift on final WSD decay)
+- Hardware-aware VRAM-tiered AUTO_TUNE sweep (full, core_only, dots, none; chunk_size 512/1024; pd up to 64)
+- Persistent XLA compilation cache, pre-import NVIDIA XLA flags, cast-once-per-step bf16/fp16 grads, ga=1 fast path
+- 2-deep background AsyncBatchPrefetcher with deterministic stop/reset around C3 updates
+- Budget/hour hard stops, SIGTERM/SIGINT graceful checkpointing, and periodic Modal volume sync
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 import gc
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import pickle
+import queue
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import numpy as np
@@ -30,6 +40,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+
+DEFAULT_HF_REPO = "ayamarsh/lf0-v2-corpus"
 
 MODEL_SPECS = {
     "1C": {"d_model": 768, "d_ff": 2304, "heads": 12, "default_seed": "anchor_grow1c_768_step0"},
@@ -48,6 +60,7 @@ STAGE_PRESETS = {
         "laggard_lr_mult": 0.25,
         "weight_decay": 0.1,
         "use_c3": True,
+        "stratified_decay": False,
         "stochastic_2exit": False,
         "signal": "S0-Mono",
     },
@@ -62,6 +75,7 @@ STAGE_PRESETS = {
         "laggard_lr_mult": 0.25,
         "weight_decay": 0.1,
         "use_c3": True,
+        "stratified_decay": False,
         "stochastic_2exit": True,
         "signal": "S0-Mono",
     },
@@ -75,7 +89,8 @@ STAGE_PRESETS = {
         "target_tokens": 500_000_000,
         "laggard_lr_mult": 0.25,
         "weight_decay": 0.1,
-        "use_c3": True,
+        "use_c3": False,
+        "stratified_decay": True,
         "stochastic_2exit": True,
         "signal": "S0-Mono",
     },
@@ -90,6 +105,7 @@ STAGE_PRESETS = {
         "laggard_lr_mult": 0.25,
         "weight_decay": 0.1,
         "use_c3": True,
+        "stratified_decay": False,
         "stochastic_2exit": True,
         "signal": "S0-Mono",
     },
@@ -103,14 +119,30 @@ STAGE_PRESETS = {
         "target_tokens": 1_000_000_000,
         "laggard_lr_mult": 0.25,
         "weight_decay": 0.1,
-        "use_c3": True,
+        "use_c3": False,
+        "stratified_decay": True,
         "stochastic_2exit": True,
         "signal": "S0-Mono",
     },
 }
 
+_NVIDIA_XLA_FLAGS = (
+    "--xla_gpu_enable_latency_hiding_scheduler=true",
+    "--xla_gpu_triton_gemm_any=true",
+    "--xla_gpu_enable_pipelined_all_gather=true",
+    "--xla_gpu_enable_pipelined_reduce_scatter=true",
+    "--xla_gpu_enable_pipelined_all_reduce=true",
+)
 
-def _clean_modal_env() -> dict[str, str]:
+_ROCM_KEYS = ("mi300", "mi325", "mi355", "amd", "instinct", "gfx9")
+_AMPERE_PLUS_KEYS = (
+    "h100", "h200", "gh200", "b200", "gb200", "a100", "a40", "a6000",
+    "a30", "a16", "a10", "a2", "l4", "l40", "rtx 30", "rtx 40", "rtx 50",
+    "rtx pro", "ada", "hopper", "blackwell",
+)
+
+
+def _clean_net_env() -> dict[str, str]:
     env = dict(os.environ)
     for k in (
         "HTTP_PROXY",
@@ -125,10 +157,154 @@ def _clean_modal_env() -> dict[str, str]:
     return env
 
 
+def _configure_xla_env(work_dir: Path) -> None:
+    """Apply NVIDIA XLA performance flags before importing JAX."""
+    if os.environ.get("TPU_NAME") or os.environ.get("COLAB_TPU_ADDR"):
+        return
+    if not shutil.which("nvidia-smi"):
+        return
+    try:
+        res = subprocess.run(
+            ["nvidia-smi"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        if res.returncode != 0:
+            return
+    except Exception:
+        return
+    existing = os.environ.get("XLA_FLAGS", "").split()
+    existing_keys = {tok.split("=", 1)[0] for tok in existing}
+    added = [flag for flag in _NVIDIA_XLA_FLAGS if flag.split("=", 1)[0] not in existing_keys]
+    if added:
+        os.environ["XLA_FLAGS"] = " ".join(existing + added).strip()
+    cache_dir = work_dir / "jax_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _enable_jax_cache(jax_mod, work_dir: Path) -> None:
+    try:
+        cache_dir = (work_dir / "jax_cache").resolve()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        jax_mod.config.update("jax_compilation_cache_dir", str(cache_dir))
+        jax_mod.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+        jax_mod.config.update("jax_persistent_cache_min_compile_time_secs", 2)
+    except Exception as exc:
+        print(f"[WARN] Could not enable persistent JAX cache: {exc}", flush=True)
+
+
+def _detect_device_precision(backend: str, kind_l: str, jnp_mod):
+    is_rocm = backend == "gpu" and any(k in kind_l for k in _ROCM_KEYS)
+    ampere_plus = backend == "gpu" and (not is_rocm) and any(k in kind_l for k in _AMPERE_PLUS_KEYS)
+    supports_bf16 = (backend == "tpu") or ampere_plus or is_rocm
+    compute_dtype = jnp_mod.bfloat16 if supports_bf16 else jnp_mod.float16
+    ns_dtype = jnp_mod.float32 if compute_dtype == jnp_mod.float16 else jnp_mod.bfloat16
+    loss_scale = 128.0 if compute_dtype == jnp_mod.float16 else 1.0
+    sdpa_hint = "tpu_xla" if backend == "tpu" else ("xla" if (is_rocm or not ampere_plus) else "cudnn")
+    return {
+        "is_rocm": is_rocm,
+        "ampere_plus": ampere_plus,
+        "supports_bf16": supports_bf16,
+        "compute_dtype": compute_dtype,
+        "ns_dtype": ns_dtype,
+        "loss_scale": loss_scale,
+        "sdpa_hint": sdpa_hint,
+    }
+
+
+def _detect_device_vram_gb(device, backend: str, kind_l: str) -> float:
+    """Query device HBM bytes directly when exposed, else infer from device_kind string."""
+    if device is not None:
+        try:
+            stats = device.memory_stats()
+            if isinstance(stats, dict):
+                limit = stats.get("bytes_limit")
+                if limit and limit > 0:
+                    return float(limit) / (1024.0 ** 3)
+        except Exception:
+            pass
+    heuristics = (
+        (("mi355",), 288.0),
+        (("mi325",), 256.0),
+        (("mi300",), 192.0),
+        (("b200", "gb200"), 180.0),
+        (("h200",), 141.0),
+        (("gh200",), 96.0),
+        (("h100", "a100-sxm4-80", "80gb"), 80.0),
+        (("l40", "a40", "a6000"), 48.0),
+        (("a100",), 40.0),
+        (("v6e",), 32.0),
+        (("rtx 5090",), 32.0),
+        (("l4", "3090", "4090", "a10"), 24.0),
+        (("v5", "t4", "a16"), 16.0),
+    )
+    for keys, gb in heuristics:
+        if any(k in kind_l for k in keys):
+            return gb
+    return 16.0 if backend == "tpu" else 24.0
+
+
+def _build_autotune_candidates(vram_gb: float, backend: str) -> list[tuple[str, int, str, bool, int]]:
+    """Return VRAM-tiered AUTO_TUNE candidates: (name, pd, remat, use_chunked, chunk_size)."""
+    if vram_gb <= 18.0:
+        return [
+            ("chunk_pd1_full", 1, "full", True, 512),
+            ("chunk_pd2_full", 2, "full", True, 512),
+            ("chunk_pd2_c1024", 2, "full", True, 1024),
+            ("chunk_pd2_core", 2, "core_only", True, 512),
+            ("chunk_pd4_full", 4, "full", True, 512),
+            ("chunk_pd2_none", 2, "none", True, 512),
+            ("direct_pd2_full", 2, "full", False, 512),
+            ("direct_pd4_full", 4, "full", False, 512),
+        ]
+    if vram_gb <= 36.0:
+        cands = [
+            ("direct_pd4_full", 4, "full", False, 512),
+            ("direct_pd4_core", 4, "core_only", False, 512),
+            ("direct_pd4_dots", 4, "dots", False, 512),
+            ("direct_pd8_full", 8, "full", False, 512),
+            ("chunk_pd4_core", 4, "core_only", True, 512),
+            ("chunk_pd4_c1024", 4, "core_only", True, 1024),
+            ("chunk_pd4_none", 4, "none", True, 512),
+            ("direct_pd2_none", 2, "none", False, 512),
+            ("chunk_pd2_full", 2, "full", True, 512),
+        ]
+        if backend == "tpu":
+            cands.append(("direct_pd8_core", 8, "core_only", False, 512))
+        return cands
+    if vram_gb <= 56.0:
+        return [
+            ("direct_pd4_core", 4, "core_only", False, 512),
+            ("direct_pd4_none", 4, "none", False, 512),
+            ("direct_pd8_full", 8, "full", False, 512),
+            ("direct_pd8_core", 8, "core_only", False, 512),
+            ("direct_pd8_dots", 8, "dots", False, 512),
+            ("direct_pd16_full", 16, "full", False, 512),
+            ("direct_pd16_core", 16, "core_only", False, 512),
+            ("chunk_pd8_core", 8, "core_only", True, 512),
+            ("chunk_pd8_c1024", 8, "core_only", True, 1024),
+            ("direct_pd4_full", 4, "full", False, 512),
+        ]
+    return [
+        ("direct_pd8_core", 8, "core_only", False, 512),
+        ("direct_pd8_none", 8, "none", False, 512),
+        ("direct_pd16_full", 16, "full", False, 512),
+        ("direct_pd16_core", 16, "core_only", False, 512),
+        ("direct_pd16_dots", 16, "dots", False, 512),
+        ("direct_pd16_none", 16, "none", False, 512),
+        ("direct_pd32_full", 32, "full", False, 512),
+        ("direct_pd32_core", 32, "core_only", False, 512),
+        ("direct_pd64_full", 64, "full", False, 512),
+        ("direct_pd4_none", 4, "none", False, 512),
+        ("chunk_pd16_core", 16, "core_only", True, 1024),
+    ]
+
+
 def _modal_get(volume: str, remote_path: str, local_dir: Path, check: bool = True) -> bool:
     local_dir.mkdir(parents=True, exist_ok=True)
     cmd = [sys.executable, "-m", "modal", "volume", "get", "--force", volume, remote_path, str(local_dir)]
-    res = subprocess.run(cmd, env=_clean_modal_env(), capture_output=not check, text=True)
+    res = subprocess.run(cmd, env=_clean_net_env(), capture_output=not check, text=True)
     if check and res.returncode != 0:
         raise RuntimeError(f"modal volume get failed for {remote_path}")
     return res.returncode == 0
@@ -137,7 +313,7 @@ def _modal_get(volume: str, remote_path: str, local_dir: Path, check: bool = Tru
 def _modal_put(volume: str, local_path: Path, remote_path: str) -> None:
     cmd = [sys.executable, "-m", "modal", "volume", "put", "--force", volume, str(local_path), remote_path]
     for attempt in range(1, 4):
-        res = subprocess.run(cmd, env=_clean_modal_env(), capture_output=True, text=True)
+        res = subprocess.run(cmd, env=_clean_net_env(), capture_output=True, text=True)
         if res.returncode == 0:
             return
         print(f"[WARN] modal put attempt {attempt} failed for {remote_path}: {res.stderr.strip()[:240]}", flush=True)
@@ -175,17 +351,33 @@ def _resolve_stage_cfg(args: argparse.Namespace) -> dict:
         preset["warmup_steps"] = int(args.warmup_steps)
     if args.stochastic_2exit is not None:
         preset["stochastic_2exit"] = bool(args.stochastic_2exit)
+    if args.stratified_decay is not None:
+        strat = bool(args.stratified_decay)
+    else:
+        strat = (preset["corpus"] == "v2_decay") or (args.stage in {"grow1c_decay", "grow1a_decay"})
+    preset["stratified_decay"] = strat
+    if strat:
+        preset["use_c3"] = False
     preset["seq_len"] = int(args.seq_len)
     return preset
 
 
 def _parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Headless multi-GPU Vultr trainer for lf0 A2-GALEFORCE.")
+    p = argparse.ArgumentParser(description="Headless multi-GPU/TPU Vultr trainer for lf0 A2-GALEFORCE.")
     p.add_argument("--run-id", type=str, default="lf0_a2_v1_wsd")
     p.add_argument("--model-size", choices=("1C", "1A"), default="1C")
     p.add_argument("--optimizer", choices=("muon", "adamw"), default="muon")
     p.add_argument("--stage", choices=tuple(STAGE_PRESETS.keys()), default="grow1c_pilot")
     p.add_argument("--corpus", choices=("v1", "v2_plateau", "v2_decay", "v2", "v1+v2"), default=None)
+    p.add_argument("--hf-repo", type=str, default=DEFAULT_HF_REPO)
+    p.add_argument("--corpus-source", choices=("auto", "hf", "modal", "local"), default="auto")
+    p.add_argument("--verify-sha256", action="store_true")
+    p.add_argument("--hf-workers", type=int, default=6)
+    p.add_argument("--stratified-decay", dest="stratified_decay", action="store_true", default=None)
+    p.add_argument("--no-stratified-decay", dest="stratified_decay", action="store_false", default=None)
+    p.add_argument("--c3-probe-shards", type=int, default=24)
+    p.add_argument("--force-auto-tune", action="store_true")
+    p.add_argument("--no-prefetch", action="store_true")
     p.add_argument("--seed-tag", type=str, default=None)
     p.add_argument("--grow-from-tag", type=str, default=None)
     p.add_argument("--modal-volume", type=str, default="loopforge-vol")
@@ -231,6 +423,12 @@ def _run_check_only(args: argparse.Namespace) -> int:
         "optimizer": args.optimizer,
         "stage": args.stage,
         "corpus": scfg["corpus"],
+        "hf_repo": args.hf_repo,
+        "corpus_source": args.corpus_source,
+        "stratified_decay": scfg["stratified_decay"],
+        "use_c3": scfg["use_c3"],
+        "c3_probe_shards": args.c3_probe_shards,
+        "prefetch": not args.no_prefetch,
         "seed_tag": seed_tag,
         "grow_from_tag": args.grow_from_tag,
         "seq_len": scfg["seq_len"],
@@ -251,7 +449,15 @@ def _run_check_only(args: argparse.Namespace) -> int:
 
 
 class PackedShardStream:
-    def __init__(self, shard_paths: list[Path], seq_len: int, seed: int = 2026):
+    """Memory-mapped packed uint16 shard stream with token-proportional stratified sampling."""
+
+    def __init__(
+        self,
+        shard_paths: list[Path],
+        seq_len: int,
+        seed: int = 2026,
+        shard_tokens: list[int] | None = None,
+    ):
         self.paths = shard_paths
         self.seq_len = seq_len
         n = len(shard_paths)
@@ -260,6 +466,11 @@ class PackedShardStream:
         self._mmaps: dict[int, np.memmap] = {}
         self.weights: np.ndarray | None = None
         self._rng = np.random.default_rng(seed)
+        if shard_tokens is not None and len(shard_tokens) == n:
+            w = np.maximum(np.asarray(shard_tokens, dtype=np.float64), 0.0)
+            s = float(np.sum(w))
+            if s > 0.0:
+                self.weights = w / s
 
     def set_weights(self, weights: list[float] | None) -> None:
         if weights is None or len(weights) != len(self.paths):
@@ -308,7 +519,11 @@ class PackedShardStream:
         return seqs[:, :-1], seqs[:, 1:]
 
     def state(self) -> dict:
-        return {"cursor": int(self.cursor), "offsets": [int(o) for o in self.offsets]}
+        return {
+            "cursor": int(self.cursor),
+            "offsets": [int(o) for o in self.offsets],
+            "rng_state": self._rng.bit_generator.state,
+        }
 
     def load_state(self, st: dict | None) -> None:
         if not isinstance(st, dict):
@@ -317,6 +532,110 @@ class PackedShardStream:
         offs = st.get("offsets", [])
         if len(offs) == len(self.paths):
             self.offsets = [int(o) for o in offs]
+        rng_st = st.get("rng_state")
+        if isinstance(rng_st, dict):
+            try:
+                self._rng.bit_generator.state = rng_st
+            except Exception:
+                pass
+
+
+class AsyncBatchPrefetcher:
+    """Bounded background prefetcher overlapping CPU sampling + H2D transfer with step compute.
+
+    Guarantees deterministic sequence parity by exposing reset_to(stream_state), which
+    stops the worker, drains queued batches, restores stream state, and restarts cleanly.
+    """
+
+    def __init__(
+        self,
+        stream: PackedShardStream,
+        grad_accum: int,
+        micro_batch: int,
+        put_fn=None,
+        maxsize: int = 2,
+    ):
+        self.stream = stream
+        self.grad_accum = int(grad_accum)
+        self.micro_batch = int(micro_batch)
+        self.put_fn = put_fn if put_fn is not None else (lambda a: a)
+        self.maxsize = max(1, int(maxsize))
+        self._q: queue.Queue = queue.Queue(maxsize=self.maxsize)
+        self._stop_ev = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._error: BaseException | None = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_ev.clear()
+        self._error = None
+        self._thread = threading.Thread(target=self._run, name="lf0-prefetch", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_ev.set()
+        if self._thread is not None:
+            while self._thread.is_alive():
+                try:
+                    self._q.get(timeout=0.05)
+                except queue.Empty:
+                    pass
+                self._thread.join(timeout=0.05)
+            self._thread = None
+        self._drain()
+
+    def _drain(self) -> None:
+        while True:
+            try:
+                self._q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _run(self) -> None:
+        try:
+            while not self._stop_ev.is_set():
+                xs, ys = [], []
+                for _ in range(self.grad_accum):
+                    xb, yb = self.stream.next_batch(self.micro_batch)
+                    xs.append(xb)
+                    ys.append(yb)
+                x_dev = self.put_fn(np.stack(xs, axis=0))
+                y_dev = self.put_fn(np.stack(ys, axis=0))
+                st_after = self.stream.state()
+                while not self._stop_ev.is_set():
+                    try:
+                        self._q.put((x_dev, y_dev, st_after), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        except BaseException as exc:
+            self._error = exc
+            while not self._stop_ev.is_set():
+                try:
+                    self._q.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def next_step_batch(self):
+        item = self._q.get()
+        if item is None:
+            if self._error is not None:
+                raise self._error
+            raise RuntimeError("AsyncBatchPrefetcher terminated unexpectedly")
+        return item
+
+    def reset_to(self, stream_state: dict) -> None:
+        self.stop()
+        self.stream.load_state(stream_state)
+
+    def __enter__(self) -> "AsyncBatchPrefetcher":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
 
 
 def _niche_lock_index(utility_np: np.ndarray) -> float:
@@ -336,7 +655,7 @@ def _maybe_select_data_root(base_data_dir: Path, use_ram_cache: bool) -> Path:
     if not shm.is_dir():
         return base_data_dir
     usage = shutil.disk_usage(shm)
-    need_bytes = 20 * 1024 * 1024 * 1024  # reserve headroom for v1+v2 + 8 GB free
+    need_bytes = 24 * 1024 * 1024 * 1024
     if usage.free > need_bytes:
         target = shm / "lf0_data"
         target.mkdir(parents=True, exist_ok=True)
@@ -346,41 +665,126 @@ def _maybe_select_data_root(base_data_dir: Path, use_ram_cache: bool) -> Path:
     return base_data_dir
 
 
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _strip_hf_uri(raw_path: str, hf_repo: str) -> str:
+    if raw_path.startswith(f"hf://{hf_repo}/"):
+        return raw_path[len(f"hf://{hf_repo}/") :]
+    return re.sub(r"^hf://[^/]+/[^/]+/", "", raw_path)
+
+
+def _get_hf_token() -> str | None:
+    tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
+    if tok:
+        return tok.strip()
+    if sys.platform == "win32":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+                val, _ = winreg.QueryValueEx(key, "HF_TOKEN")
+                if val:
+                    return str(val).strip()
+        except Exception:
+            pass
+    return None
+
+
+def _hf_download_one(
+    hf_repo: str,
+    repo_rel: str,
+    dst: Path,
+    expected_tokens: int | None,
+    expected_sha256: str | None,
+    verify_sha256: bool,
+    hf_token: str | None,
+) -> Path:
+    from huggingface_hub import hf_hub_download
+
+    expected_bytes = (int(expected_tokens) * 2) if expected_tokens is not None else None
+    if dst.is_file() and (expected_bytes is None or dst.stat().st_size == expected_bytes):
+        return dst
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    cached = hf_hub_download(
+        repo_id=hf_repo,
+        repo_type="dataset",
+        filename=repo_rel,
+        token=hf_token,
+        local_dir=str(dst.parents[len(Path(repo_rel).parts) - 1]),
+    )
+    resolved = Path(cached)
+    if resolved.resolve() != dst.resolve():
+        shutil.copy2(resolved, dst)
+    if expected_bytes is not None and dst.stat().st_size != expected_bytes:
+        raise RuntimeError(f"Size mismatch for {repo_rel}: got {dst.stat().st_size}, expected {expected_bytes}")
+    if verify_sha256 and expected_sha256:
+        got = _sha256_file(dst)
+        if got != expected_sha256:
+            dst.unlink(missing_ok=True)
+            raise RuntimeError(f"SHA-256 mismatch for {repo_rel}: got {got[:16]}, expected {expected_sha256[:16]}")
+    return dst
+
+
+def _has_modal_creds() -> bool:
+    if os.environ.get("MODAL_TOKEN_ID") and os.environ.get("MODAL_TOKEN_SECRET"):
+        return True
+    return (Path.home() / ".modal.toml").is_file()
+
+
 def _pull_corpus(
     corpus_mode: str,
     data_root: Path,
     volume: str,
     no_sync: bool,
-) -> tuple[int, list[Path], list[int], list[Path]]:
+    hf_repo: str = DEFAULT_HF_REPO,
+    corpus_source: str = "auto",
+    verify_sha256: bool = False,
+    hf_workers: int = 6,
+) -> tuple[int, list[Path], list[int], list[str], list[Path]]:
     v1_dir = data_root / "v1"
-    v2_dir = data_root / "v2"
-    v1_man_path = v1_dir / "manifest.json"
-    if not v1_man_path.is_file():
-        if no_sync:
-            raise FileNotFoundError(f"Missing {v1_man_path}")
-        _modal_get(volume, "/lf0_data/v1/manifest.json", v1_dir, check=True)
-    v1_man = json.loads(v1_man_path.read_text(encoding="utf-8"))
-    vocab_size = int(v1_man["vocab_size"])
-
-    val_rels = [
-        v1_man["splits"]["stage12_val"]["shards"][0]["path"].replace("/vol/lf0_data/v1/", ""),
-        v1_man["splits"]["stage3_val"]["shards"][0]["path"].replace("/vol/lf0_data/v1/", ""),
-    ]
+    vocab_size: int | None = None
     val_paths: list[Path] = []
-    for rel in val_rels:
-        dst = v1_dir / rel
-        if not dst.is_file():
-            if no_sync:
-                raise FileNotFoundError(f"Missing val shard {dst}")
-            print(f"Pulling v1 val shard {rel}...", flush=True)
-            _modal_get(volume, f"/lf0_data/v1/{rel}", dst.parent, check=True)
-        val_paths.append(dst)
+
+    # Try canonical v1 val shards first for apples-to-apples comparisons against 52.6M anchor.
+    v1_man_path = v1_dir / "manifest.json"
+    can_try_modal = (not no_sync) and corpus_source != "local" and _has_modal_creds()
+    if corpus_mode in {"v1", "v1+v2"} or v1_man_path.is_file() or can_try_modal:
+        if not v1_man_path.is_file() and can_try_modal:
+            _modal_get(volume, "/lf0_data/v1/manifest.json", v1_dir, check=(corpus_mode in {"v1", "v1+v2"}))
+        if v1_man_path.is_file():
+            v1_man = json.loads(v1_man_path.read_text(encoding="utf-8"))
+            vocab_size = int(v1_man["vocab_size"])
+            val_rels = [
+                v1_man["splits"]["stage12_val"]["shards"][0]["path"].replace("/vol/lf0_data/v1/", ""),
+                v1_man["splits"]["stage3_val"]["shards"][0]["path"].replace("/vol/lf0_data/v1/", ""),
+            ]
+            for rel in val_rels:
+                dst = v1_dir / rel
+                if not dst.is_file() and can_try_modal:
+                    print(f"Pulling v1 val shard {rel}...", flush=True)
+                    _modal_get(volume, f"/lf0_data/v1/{rel}", dst.parent, check=True)
+                if dst.is_file():
+                    val_paths.append(dst)
 
     train_paths: list[Path] = []
     train_tokens: list[int] = []
+    train_sources: list[str] = []
     seen_sha: set[str] = set()
 
     if corpus_mode in {"v1", "v1+v2"}:
+        if not v1_man_path.is_file():
+            raise FileNotFoundError(f"Missing {v1_man_path} required for corpus={corpus_mode}")
+        v1_man = json.loads(v1_man_path.read_text(encoding="utf-8"))
+        vocab_size = int(v1_man["vocab_size"])
         for split_key in ("stage12_train", "stage3_train"):
             for sh in v1_man["splits"][split_key]["shards"]:
                 sha = sh.get("sha256", sh["path"])
@@ -390,67 +794,148 @@ def _pull_corpus(
                 rel = sh["path"].replace("/vol/lf0_data/v1/", "")
                 dst = v1_dir / rel
                 if not dst.is_file():
-                    if no_sync:
+                    if not can_try_modal:
                         raise FileNotFoundError(f"Missing v1 shard {dst}")
                     print(f"Pulling v1 train shard {rel}...", flush=True)
                     _modal_get(volume, f"/lf0_data/v1/{rel}", dst.parent, check=True)
                 train_paths.append(dst)
                 train_tokens.append(int(sh["tokens"]))
+                train_sources.append(str(sh.get("source", split_key)))
 
     if corpus_mode in {"v2", "v2_plateau", "v2_decay", "v1+v2"}:
-        if corpus_mode == "v2_decay":
-            remote_cands = [("/lf0_data/v2/decay", v2_dir / "decay")]
-        elif corpus_mode == "v2_plateau":
-            remote_cands = [("/lf0_data/v2/plateau", v2_dir / "plateau"), ("/lf0_data/v2", v2_dir)]
+        sub_prefix = "v2/decay" if corpus_mode == "v2_decay" else "v2/plateau"
+        use_hf = corpus_source in {"auto", "hf"}
+        hf_token = _get_hf_token() if use_hf else None
+
+        v2_man_path = data_root / sub_prefix / "manifest.json"
+        source_used = "local"
+        if v2_man_path.is_file() and corpus_source in {"auto", "local"}:
+            source_used = "local"
+        elif use_hf:
+            from huggingface_hub import hf_hub_download
+
+            print(f"Pulling HF manifest {hf_repo}:{sub_prefix}/manifest.json...", flush=True)
+            v2_man_path.parent.mkdir(parents=True, exist_ok=True)
+            dl_man = hf_hub_download(
+                repo_id=hf_repo,
+                repo_type="dataset",
+                filename=f"{sub_prefix}/manifest.json",
+                token=hf_token,
+                local_dir=str(data_root),
+            )
+            if Path(dl_man).resolve() != v2_man_path.resolve():
+                shutil.copy2(dl_man, v2_man_path)
+            source_used = "hf"
+        elif corpus_source == "modal":
+            r_root = f"/lf0_data/{sub_prefix}"
+            if not _modal_get(volume, f"{r_root}/manifest.json", v2_man_path.parent, check=False):
+                raise FileNotFoundError(f"Could not find Modal manifest {r_root}/manifest.json")
+            source_used = "modal"
         else:
-            remote_cands = [("/lf0_data/v2/plateau", v2_dir / "plateau"), ("/lf0_data/v2", v2_dir)]
+            raise FileNotFoundError(f"Missing local manifest {v2_man_path}")
 
-        v2_remote_root = None
-        v2_local_root = None
-        for r_root, l_root in remote_cands:
-            mp = l_root / "manifest.json"
-            if mp.is_file():
-                v2_remote_root, v2_local_root = r_root, l_root
-                break
-            if not no_sync and _modal_get(volume, f"{r_root}/manifest.json", l_root, check=False):
-                v2_remote_root, v2_local_root = r_root, l_root
-                break
-        if v2_remote_root is None or v2_local_root is None:
-            raise FileNotFoundError(f"Could not find v2 manifest for corpus={corpus_mode}")
-
-        v2_man = json.loads((v2_local_root / "manifest.json").read_text(encoding="utf-8"))
+        v2_man = json.loads(v2_man_path.read_text(encoding="utf-8"))
+        if vocab_size is None:
+            vocab_size = int(v2_man["vocab_size"])
         splits_map = v2_man.get("splits", {})
         split_key = next(
             (k for k in ("v2_plateau_train", "v2_decay_train", "v2_train") if k in splits_map),
             None,
         )
         if split_key is None:
-            raise KeyError(f"No recognized v2 train split in {v2_local_root / 'manifest.json'}: {list(splits_map.keys())}")
-        prefix = f"/vol{v2_remote_root}/"
+            raise KeyError(f"No recognized v2 train split in {v2_man_path}: {list(splits_map.keys())}")
+
+        entries = []
         for sh in splits_map[split_key]["shards"]:
             sha = sh.get("sha256", sh["path"])
             if sha in seen_sha:
                 continue
             seen_sha.add(sha)
-            rel = sh["path"].replace(prefix, "").replace("/vol/lf0_data/v2/", "")
-            dst = v2_local_root / rel
-            if not dst.is_file():
-                if no_sync:
-                    raise FileNotFoundError(f"Missing v2 shard {dst}")
-                print(f"Pulling v2 train shard {v2_remote_root}/{rel}...", flush=True)
-                _modal_get(volume, f"{v2_remote_root}/{rel}", dst.parent, check=True)
-            train_paths.append(dst)
-            train_tokens.append(int(sh["tokens"]))
+            raw_p = str(sh["path"])
+            if raw_p.startswith("hf://"):
+                repo_rel = _strip_hf_uri(raw_p, hf_repo)
+                dst = data_root / repo_rel
+            else:
+                rel = raw_p.replace(f"/vol/lf0_data/{sub_prefix}/", "").replace("/vol/lf0_data/v2/", "").lstrip("/")
+                repo_rel = f"{sub_prefix}/{rel}"
+                dst = data_root / repo_rel
+            src_name = str(sh.get("source") or sh.get("dominant_source") or Path(repo_rel).stem)
+            entries.append((repo_rel, dst, int(sh["tokens"]), sh.get("sha256"), src_name))
 
+        if source_used == "hf":
+            missing = [e for e in entries if not (e[1].is_file() and e[1].stat().st_size == e[2] * 2)]
+            if missing:
+                print(
+                    f"Downloading {len(missing)}/{len(entries)} {sub_prefix} shards from HF ({hf_workers} workers)...",
+                    flush=True,
+                )
+                with ThreadPoolExecutor(max_workers=max(1, hf_workers)) as pool:
+                    futs = {
+                        pool.submit(
+                            _hf_download_one,
+                            hf_repo,
+                            e[0],
+                            e[1],
+                            e[2],
+                            e[3],
+                            verify_sha256,
+                            hf_token,
+                        ): e[0]
+                        for e in missing
+                    }
+                    done_n = 0
+                    for fut in as_completed(futs):
+                        fut.result()
+                        done_n += 1
+                        if done_n % 8 == 0 or done_n == len(missing):
+                            print(f"  [HF {done_n}/{len(missing)}] ready", flush=True)
+        elif source_used == "modal":
+            for repo_rel, dst, tok_n, _, _ in entries:
+                if not (dst.is_file() and dst.stat().st_size == tok_n * 2):
+                    print(f"Pulling Modal shard /lf0_data/{repo_rel}...", flush=True)
+                    _modal_get(volume, f"/lf0_data/{repo_rel}", dst.parent, check=True)
+        else:
+            for repo_rel, dst, tok_n, _, _ in entries:
+                if not dst.is_file():
+                    raise FileNotFoundError(f"Missing local shard {dst}")
+                if dst.stat().st_size != tok_n * 2:
+                    raise RuntimeError(f"Size mismatch for {dst}: {dst.stat().st_size} != {tok_n * 2}")
+
+        for _, dst, tok_n, _, src_name in entries:
+            train_paths.append(dst)
+            train_tokens.append(tok_n)
+            train_sources.append(src_name)
+
+    if vocab_size is None:
+        raise RuntimeError("Could not determine vocab_size from corpus manifests")
     assert train_paths, f"No train shards loaded for corpus={corpus_mode}"
-    print(f"Corpus ready ({corpus_mode}): {len(train_paths)} shards, {sum(train_tokens):,} tokens, 2 v1 val shards", flush=True)
-    return vocab_size, train_paths, train_tokens, val_paths
+
+    if len(val_paths) < 2:
+        if len(train_paths) >= 2:
+            print(
+                "[WARN] v1 val shards unavailable (no Modal creds / local v1); "
+                "falling back to last 2 train shards for periodic monitor eval.",
+                flush=True,
+            )
+            val_paths = [train_paths[-2], train_paths[-1]]
+        else:
+            val_paths = [train_paths[0], train_paths[0]]
+
+    print(
+        f"Corpus ready ({corpus_mode}): {len(train_paths)} shards, {sum(train_tokens):,} tokens, "
+        f"{len(val_paths)} val shards",
+        flush=True,
+    )
+    return vocab_size, train_paths, train_tokens, train_sources, val_paths
 
 
 def main() -> int:
     args = _parse_args()
     if args.check_only:
         return _run_check_only(args)
+
+    work_dir = args.work_dir.resolve()
+    _configure_xla_env(work_dir)
 
     import jax
     import jax.numpy as jnp
@@ -463,6 +948,8 @@ def main() -> int:
     from lf0_jax.optim import build_lf0_optimizer, count_optimizer_params
     from lf0_jax.signals import chunked_head_trajectory_loss, trajectory_loss
 
+    _enable_jax_cache(jax, work_dir)
+
     scfg = _resolve_stage_cfg(args)
     mspec = MODEL_SPECS[args.model_size]
     max_hours = _compute_max_hours(args)
@@ -472,7 +959,6 @@ def main() -> int:
     remote_run_dir = f"/lf0_runs/{args.run_id}"
     remote_exp_dir = f"{remote_run_dir}/{exp_name}"
 
-    work_dir = args.work_dir.resolve()
     out_dir = work_dir / "runs" / args.run_id / exp_name
     out_dir.mkdir(parents=True, exist_ok=True)
     data_root = _maybe_select_data_root(work_dir / "data", args.ram_cache)
@@ -492,20 +978,16 @@ def main() -> int:
     n_devices = len(devices)
     device_kind = str(devices[0].device_kind) if devices else "unknown"
     kind_l = device_kind.lower()
-    ampere_plus = backend == "gpu" and any(
-        k in kind_l
-        for k in (
-            "h100", "h200", "b200", "a100", "a40", "a6000", "a10",
-            "l4", "l40", "rtx 30", "rtx 40", "rtx 50", "ada", "hopper", "blackwell",
-        )
-    )
-    compute_dtype = jnp.float16 if (backend == "gpu" and not ampere_plus) else jnp.bfloat16
-    ns_dtype = jnp.float32 if compute_dtype == jnp.float16 else jnp.bfloat16
-    loss_scale = 128.0 if compute_dtype == jnp.float16 else 1.0
+    prec = _detect_device_precision(backend, kind_l, jnp)
+    compute_dtype = prec["compute_dtype"]
+    ns_dtype = prec["ns_dtype"]
+    loss_scale = float(prec["loss_scale"])
+    vram_gb = _detect_device_vram_gb(devices[0] if devices else None, backend, kind_l)
 
     print(
-        f"JAX {jax.__version__} | {backend} | {n_devices}x {device_kind} | "
-        f"dtype={compute_dtype} ns={ns_dtype} | exp={exp_name} | max_hours={max_hours}",
+        f"JAX {jax.__version__} | {backend} | {n_devices}x {device_kind} (~{vram_gb:.1f} GiB/dev) | "
+        f"dtype={compute_dtype} ns={ns_dtype} sdpa={prec['sdpa_hint']} | "
+        f"exp={exp_name} | stratified_decay={scfg['stratified_decay']} | max_hours={max_hours}",
         flush=True,
     )
 
@@ -517,8 +999,15 @@ def main() -> int:
     def _replicate(tree):
         return jax.tree.map(lambda a: jax.device_put(a, replicated) if hasattr(a, "dtype") else a, tree)
 
-    vocab_size, train_paths, train_tokens, val_paths = _pull_corpus(
-        scfg["corpus"], data_root, args.modal_volume, args.no_modal_sync
+    vocab_size, train_paths, train_tokens, train_sources, val_paths = _pull_corpus(
+        scfg["corpus"],
+        data_root,
+        args.modal_volume,
+        args.no_modal_sync,
+        hf_repo=args.hf_repo,
+        corpus_source=args.corpus_source,
+        verify_sha256=args.verify_sha256,
+        hf_workers=args.hf_workers,
     )
 
     def make_model_cfg(remat_mode: str | bool, spec: dict = mspec) -> ModelConfig:
@@ -578,7 +1067,7 @@ def main() -> int:
 
     # --- Load checkpoint or seed (or run in-place 1C -> 1A growth) ---
     latest_dir = out_dir / "ckpt_latest"
-    if not (latest_dir / "state.pkl").is_file() and not args.no_modal_sync:
+    if not (latest_dir / "state.pkl").is_file() and not args.no_modal_sync and _has_modal_creds():
         found = _modal_get(args.modal_volume, f"{remote_exp_dir}/ckpt_latest/state.pkl", latest_dir, check=False)
         if found:
             _modal_get(args.modal_volume, f"{remote_exp_dir}/ckpt_latest/meta.json", latest_dir, check=False)
@@ -620,7 +1109,6 @@ def main() -> int:
         print(f"Running grow_width: {d_old}/{f_old}/{h_old}H -> {new_cfg.d_model}/{new_cfg.d_ff}/{new_cfg.heads}H", flush=True)
         p_new, b_new, migration = grow_width(p_old, b_old, old_cfg, new_cfg, seed=2026, noise_rel=0.05)
 
-        # Verify step-0 FP32 logit KL parity (< 1e-4).
         test_toks = jnp.asarray(np.random.default_rng(0).integers(0, vocab_size, (1, 128), dtype=np.int32))
         with jax.default_matmul_precision("highest"):
             lo_old = forward(p_old, b_old, test_toks, old_cfg).logits[-1].astype(jnp.float32)
@@ -722,10 +1210,19 @@ def main() -> int:
 
     print("Optimizer parameter split:", count_optimizer_params(params), flush=True)
 
-    train_stream = PackedShardStream(train_paths, seq_len, seed=2026)
+    train_stream = PackedShardStream(train_paths, seq_len, seed=2026, shard_tokens=train_tokens)
     train_stream.load_state(meta.get("stream", {}))
+    if scfg["stratified_decay"] and train_stream.weights is not None:
+        pairs = sorted(
+            zip(train_sources, train_tokens, train_stream.weights.tolist()),
+            key=lambda x: x[2],
+            reverse=True,
+        )
+        top_s = ", ".join(f"{n}:{w*100:.2f}%" for n, _, w in pairs[:5])
+        bot_s = ", ".join(f"{n}:{w*100:.2f}%" for n, _, w in pairs[-3:])
+        print(f"[STRATIFIED DECAY LOCKED] {len(pairs)} shards | top=[{top_s}] | tail=[{bot_s}]", flush=True)
 
-    def make_train_step(cfg_i: ModelConfig, use_chunked_i: bool):
+    def make_train_step(cfg_i: ModelConfig, use_chunked_i: bool, chunk_size_i: int = 512):
         @partial(
             jax.jit,
             donate_argnums=(0, 2),
@@ -733,48 +1230,73 @@ def main() -> int:
             out_shardings=(replicated, replicated, replicated),
         )
         def _step(params_i, buffers_i, opt_state_i, x_acc, y_acc, step_idx):
-            def micro_grad(carry, item):
-                g_sum, l_sum = carry
-                xb, yb, micro_i = item
+            # Cast master params and buffers to compute_dtype ONCE per optimizer step.
+            cp_step = jax.tree.map(lambda w: w.astype(compute_dtype) if w is not None else None, params_i)
+            cb_step = jax.tree.map(lambda a: a.astype(compute_dtype) if a is not None else None, buffers_i)
+            ls_f = jnp.asarray(loss_scale, dtype=jnp.float32)
+
+            def _single_loss(cp, xb, yb, micro_i):
                 se = ((step_idx + micro_i) % (cfg_i.loops - 1)) if scfg["stochastic_2exit"] else None
+                if use_chunked_i:
+                    out = forward(cp, cb_step, xb, cfg_i, return_hidden=True, sample_early_exit=se)
+                    base_loss = chunked_head_trajectory_loss(
+                        out.logits, cp.head_w, yb, signal=scfg["signal"],
+                        chunk_size=chunk_size_i, sample_early_exit=se, full_depth=cfg_i.loops,
+                    )
+                else:
+                    out = forward(cp, cb_step, xb, cfg_i, return_hidden=False, sample_early_exit=se)
+                    base_loss = trajectory_loss(
+                        out.logits, yb, signal=scfg["signal"], checkpoint_loss=False,
+                        compute_movement=False, sample_early_exit=se, full_depth=cfg_i.loops,
+                    ).loss
+                return base_loss * ls_f
 
-                def loss_fn(mp):
-                    cp = jax.tree.map(lambda w: w.astype(compute_dtype) if w is not None else None, mp)
-                    cb = jax.tree.map(lambda a: a.astype(compute_dtype) if a is not None else None, buffers_i)
-                    if use_chunked_i:
-                        out = forward(cp, cb, xb, cfg_i, return_hidden=True, sample_early_exit=se)
-                        base_loss = chunked_head_trajectory_loss(
-                            out.logits, cp.head_w, yb, signal=scfg["signal"],
-                            chunk_size=512, sample_early_exit=se, full_depth=cfg_i.loops,
-                        )
-                    else:
-                        out = forward(cp, cb, xb, cfg_i, return_hidden=False, sample_early_exit=se)
-                        base_loss = trajectory_loss(
-                            out.logits, yb, signal=scfg["signal"], checkpoint_loss=False,
-                            compute_movement=False, sample_early_exit=se, full_depth=cfg_i.loops,
-                        ).loss
-                    return base_loss * jnp.asarray(loss_scale, dtype=jnp.float32)
+            ga = x_acc.shape[0]
+            if ga == 1:
+                scaled_loss, grads_c = jax.value_and_grad(
+                    lambda cp: _single_loss(cp, x_acc[0], y_acc[0], jnp.int32(0))
+                )(cp_step)
+                inv_g = jnp.asarray(1.0 / loss_scale, dtype=jnp.float32)
+                grads = jax.tree.map(
+                    lambda g: None if g is None else g.astype(jnp.float32) * inv_g,
+                    grads_c,
+                )
+                l_mean = scaled_loss / ls_f
+            else:
+                def micro_grad(carry, item):
+                    g_sum, l_sum = carry
+                    xb, yb, micro_i = item
+                    scaled_loss, grads_c = jax.value_and_grad(
+                        lambda cp: _single_loss(cp, xb, yb, micro_i)
+                    )(cp_step)
+                    g_next = jax.tree.map(
+                        lambda a, b: None if a is None else (a + b.astype(jnp.float32)),
+                        g_sum,
+                        grads_c,
+                    )
+                    return (g_next, l_sum + scaled_loss / ls_f), None
 
-                scaled_loss, grads = jax.value_and_grad(loss_fn)(params_i)
-                return (
-                    jax.tree.map(lambda a, b: a + b, g_sum, grads),
-                    l_sum + scaled_loss / jnp.asarray(loss_scale, dtype=jnp.float32),
-                ), None
+                zero_g = jax.tree.map(lambda w: None if w is None else jnp.zeros_like(w, dtype=jnp.float32), params_i)
+                micro_idxs = jnp.arange(ga, dtype=jnp.int32)
+                (g_tot, l_tot), _ = jax.lax.scan(
+                    micro_grad, (zero_g, jnp.asarray(0.0, dtype=jnp.float32)), (x_acc, y_acc, micro_idxs)
+                )
+                inv_g = jnp.asarray(1.0 / (ga * loss_scale), dtype=jnp.float32)
+                grads = jax.tree.map(lambda g: None if g is None else g * inv_g, g_tot)
+                l_mean = l_tot / jnp.asarray(ga, dtype=jnp.float32)
 
-            zero_g = jax.tree.map(jnp.zeros_like, params_i)
-            micro_idxs = jnp.arange(x_acc.shape[0], dtype=jnp.int32)
-            (g_tot, l_tot), _ = jax.lax.scan(
-                micro_grad, (zero_g, jnp.asarray(0.0, dtype=jnp.float32)), (x_acc, y_acc, micro_idxs)
-            )
-            inv_g = jnp.asarray(1.0 / (x_acc.shape[0] * loss_scale), dtype=jnp.float32)
-            grads = jax.tree.map(lambda g: g * inv_g, g_tot)
             updates, new_opt = tx.update(grads, opt_state_i, params_i)
-            return optax.apply_updates(params_i, updates), new_opt, l_tot / jnp.asarray(x_acc.shape[0], dtype=jnp.float32)
+            return optax.apply_updates(params_i, updates), new_opt, l_mean
 
         return _step
 
-    # Defaults for 48-80GB GPUs before auto-tune
-    per_dev, remat, use_chunked = 4, "core_only", False
+    # Safe hardware defaults before auto-tune
+    if vram_gb <= 18.0:
+        per_dev, remat, use_chunked, chunk_size = (1 if args.model_size == "1A" else 2), "full", True, 512
+    elif vram_gb <= 36.0:
+        per_dev, remat, use_chunked, chunk_size = 4, "full", False, 512
+    else:
+        per_dev, remat, use_chunked, chunk_size = 4, "core_only", False, 512
     cap = min(total_seqs, per_dev * n_devices)
     global_mb = n_devices
     cand = cap - (cap % n_devices)
@@ -787,56 +1309,105 @@ def main() -> int:
     grad_accum = max(1, total_seqs // micro_batch)
 
     if args.auto_tune:
-        print(f"\n=== AUTO-TUNE ({args.model_size} {args.optimizer}, {n_devices}x {device_kind}, 2exit={scfg['stochastic_2exit']}) ===", flush=True)
-        candidates = [
-            ("direct_pd4_full", 4, "full", False),
-            ("direct_pd4_core", 4, "core_only", False),
-            ("direct_pd8_full", 8, "full", False),
-            ("direct_pd8_core", 8, "core_only", False),
-            ("direct_pd16_full", 16, "full", False),
-            ("direct_pd4_none", 4, "none", False),
-            ("chunk_pd2_full", 2, "full", True),
-            ("chunk_pd4_full", 4, "full", True),
-            ("chunk_pd1_full", 1, "full", True),
-        ]
-        best_at = None
-        step_idx_d = jax.device_put(np.int32(0), replicated)
-        for name, pd_c, remat_c, use_ch_c in candidates:
-            mb_c = pd_c * n_devices
-            if mb_c > total_seqs or total_seqs % mb_c != 0:
-                continue
-            ga_c = total_seqs // mb_c
+        at_cache_path = out_dir / "autotune_cache.json"
+        at_key = (
+            f"{device_kind}|n={n_devices}|{args.model_size}|{args.optimizer}|T={seq_len}|"
+            f"g={args.global_tokens_per_step}|2e={scfg['stochastic_2exit']}|dt={compute_dtype}"
+        )
+        loaded_cache = None
+        if not args.force_auto_tune and at_cache_path.is_file():
             try:
-                cfg_c = make_model_cfg(remat_c)
-                step_c = make_train_step(cfg_c, use_ch_c)
-                d_params = jax.tree.map(lambda a: jax.device_put(np.array(jax.device_get(a)), replicated) if a is not None else None, params)
-                d_buffers = jax.tree.map(lambda a: jax.device_put(np.array(jax.device_get(a)), replicated) if a is not None else None, buffers)
-                d_opt = _replicate(tx.init(d_params))
-                d_xa = jax.device_put(np.random.randint(0, vocab_size, (ga_c, mb_c, seq_len), dtype=np.int32), accum_shard)
-                d_ya = jax.device_put(np.random.randint(0, vocab_size, (ga_c, mb_c, seq_len), dtype=np.int32), accum_shard)
-                d_params, d_opt, d_loss = step_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
-                d_loss.block_until_ready()
-                t0_a = time.perf_counter()
-                d_params, d_opt, d_loss = step_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
-                d_loss.block_until_ready()
-                dt = time.perf_counter() - t0_a
-                tps = (ga_c * mb_c * seq_len) / max(1e-6, dt)
-                lv = float(d_loss)
-                print(f"[AUTOTUNE] {name:16s} | pd={pd_c:2d} ga={ga_c:2d} | {dt:5.2f}s | {tps:8.0f} tok/s | loss={lv:.3f}", flush=True)
-                if math.isfinite(lv) and (best_at is None or tps > best_at[0]):
-                    best_at = (tps, name, pd_c, mb_c, ga_c, remat_c, use_ch_c)
-                del d_params, d_buffers, d_opt, d_xa, d_ya, d_loss, step_c
-            except Exception as exc:
-                print(f"[AUTOTUNE] {name:16s} | SKIP: {str(exc).splitlines()[0][:100]}", flush=True)
-            gc.collect()
-            jax.clear_caches()
-        if best_at is not None:
-            tps_w, name_w, pd_w, mb_w, ga_w, remat_w, use_ch_w = best_at
-            per_dev, micro_batch, grad_accum, remat, use_chunked = pd_w, mb_w, ga_w, remat_w, use_ch_w
-            print(f"[AUTOTUNE WINNER] {name_w} | pd={pd_w} ga={ga_w} remat={remat_w} chunked={use_ch_w} -> {tps_w:,.0f} tok/s\n", flush=True)
+                raw_c = json.loads(at_cache_path.read_text(encoding="utf-8"))
+                if raw_c.get("key") == at_key and isinstance(raw_c.get("winner"), dict):
+                    loaded_cache = raw_c["winner"]
+            except Exception:
+                loaded_cache = None
+
+        if loaded_cache is not None:
+            per_dev = int(loaded_cache["pd"])
+            micro_batch = int(loaded_cache["mb"])
+            grad_accum = int(loaded_cache["ga"])
+            remat = str(loaded_cache["remat"])
+            use_chunked = bool(loaded_cache["use_chunked"])
+            chunk_size = int(loaded_cache.get("chunk_size", 512))
+            print(
+                f"[AUTOTUNE CACHE HIT] {loaded_cache['name']} | pd={per_dev} ga={grad_accum} "
+                f"remat={remat} chunked={use_chunked} cs={chunk_size} ({loaded_cache['tok_per_s']:,.0f} tok/s)",
+                flush=True,
+            )
+        else:
+            candidates = _build_autotune_candidates(vram_gb, backend)
+            print(
+                f"\n=== AUTO-TUNE ({args.model_size} {args.optimizer}, {n_devices}x {device_kind} "
+                f"~{vram_gb:.0f}GB, {len(candidates)} cands, 2exit={scfg['stochastic_2exit']}) ===",
+                flush=True,
+            )
+            best_at = None
+            sweep_rows = []
+            step_idx_d = jax.device_put(np.int32(0), replicated)
+            for name, pd_c, remat_c, use_ch_c, cs_c in candidates:
+                mb_c = pd_c * n_devices
+                if mb_c > total_seqs or total_seqs % mb_c != 0:
+                    continue
+                ga_c = total_seqs // mb_c
+                try:
+                    cfg_c = make_model_cfg(remat_c)
+                    step_c = make_train_step(cfg_c, use_ch_c, cs_c)
+                    d_params = jax.tree.map(lambda a: jax.device_put(np.array(jax.device_get(a)), replicated) if a is not None else None, params)
+                    d_buffers = jax.tree.map(lambda a: jax.device_put(np.array(jax.device_get(a)), replicated) if a is not None else None, buffers)
+                    d_opt = _replicate(tx.init(d_params))
+                    d_xa = jax.device_put(np.random.randint(0, vocab_size, (ga_c, mb_c, seq_len), dtype=np.int32), accum_shard)
+                    d_ya = jax.device_put(np.random.randint(0, vocab_size, (ga_c, mb_c, seq_len), dtype=np.int32), accum_shard)
+                    d_params, d_opt, d_loss = step_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
+                    d_loss.block_until_ready()
+                    t0_a = time.perf_counter()
+                    d_params, d_opt, d_loss = step_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
+                    d_loss.block_until_ready()
+                    dt = time.perf_counter() - t0_a
+                    tps = (ga_c * mb_c * seq_len) / max(1e-6, dt)
+                    lv = float(d_loss)
+                    print(f"[AUTOTUNE] {name:16s} | pd={pd_c:2d} ga={ga_c:2d} cs={cs_c:4d} | {dt:5.2f}s | {tps:8.0f} tok/s | loss={lv:.3f}", flush=True)
+                    sweep_rows.append({"name": name, "pd": pd_c, "ga": ga_c, "remat": remat_c, "chunked": use_ch_c, "cs": cs_c, "dt": round(dt, 4), "tok_per_s": round(tps, 1), "loss": round(lv, 4)})
+                    if math.isfinite(lv) and (best_at is None or tps > best_at[0]):
+                        best_at = (tps, name, pd_c, mb_c, ga_c, remat_c, use_ch_c, cs_c)
+                    del d_params, d_buffers, d_opt, d_xa, d_ya, d_loss, step_c
+                except Exception as exc:
+                    print(f"[AUTOTUNE] {name:16s} | SKIP: {str(exc).splitlines()[0][:100]}", flush=True)
+                gc.collect()
+                jax.clear_caches()
+            if best_at is not None:
+                tps_w, name_w, pd_w, mb_w, ga_w, remat_w, use_ch_w, cs_w = best_at
+                per_dev, micro_batch, grad_accum, remat, use_chunked, chunk_size = (
+                    pd_w, mb_w, ga_w, remat_w, use_ch_w, cs_w
+                )
+                print(
+                    f"[AUTOTUNE WINNER] {name_w} | pd={pd_w} ga={ga_w} remat={remat_w} "
+                    f"chunked={use_ch_w} cs={cs_w} -> {tps_w:,.0f} tok/s\n",
+                    flush=True,
+                )
+                _atomic_write_bytes(
+                    at_cache_path,
+                    json.dumps(
+                        {
+                            "key": at_key,
+                            "winner": {
+                                "name": name_w,
+                                "pd": pd_w,
+                                "mb": mb_w,
+                                "ga": ga_w,
+                                "remat": remat_w,
+                                "use_chunked": use_ch_w,
+                                "chunk_size": cs_w,
+                                "tok_per_s": round(tps_w, 1),
+                            },
+                            "sweep": sweep_rows,
+                        },
+                        indent=2,
+                    ).encode("utf-8"),
+                )
 
     cfg = make_model_cfg(remat)
-    train_step = make_train_step(cfg, use_chunked)
+    train_step = make_train_step(cfg, use_chunked, chunk_size)
 
     @partial(
         jax.jit,
@@ -904,14 +1475,24 @@ def main() -> int:
         return jnp.mean(gp), ent, util_vec
 
     class C3GaleforceShardController:
-        def __init__(self, n_shards: int, shard_tokens: list[int], eta: float = 0.35):
+        def __init__(
+            self,
+            n_shards: int,
+            shard_tokens: list[int],
+            eta: float = 0.35,
+            max_probe_shards: int = 24,
+        ):
             self.n_shards = n_shards
             self.eta = eta
+            self.max_probe_shards = int(max_probe_shards)
             base = np.asarray(shard_tokens, dtype=np.float64)
             self.base_prior = base / np.sum(base) if np.sum(base) > 0 else np.full(n_shards, 1.0 / n_shards)
             self.min_w = 0.5 * self.base_prior
-            self.max_w = np.minimum(0.15, 2.0 * self.base_prior)
+            self.max_w = np.minimum(0.30, 2.0 * self.base_prior)
             self.weights = self.base_prior.copy()
+            self.last_gains = np.zeros(n_shards, dtype=np.float64)
+            self.last_ents = np.zeros(n_shards, dtype=np.float64)
+            self.probe_cursor = 0
             self.phase = "deepen"
             self.niche = 0
 
@@ -925,7 +1506,12 @@ def main() -> int:
             return w
 
         def state(self) -> dict:
-            return {"weights": [float(x) for x in self.weights], "phase": self.phase, "niche": int(self.niche)}
+            return {
+                "weights": [float(x) for x in self.weights],
+                "phase": self.phase,
+                "niche": int(self.niche),
+                "probe_cursor": int(self.probe_cursor),
+            }
 
         def load_state(self, st: dict | None) -> None:
             if not isinstance(st, dict):
@@ -935,26 +1521,34 @@ def main() -> int:
                 self.weights = self._project_bounds(np.asarray(w, dtype=np.float64))
             self.phase = str(st.get("phase", "deepen"))
             self.niche = int(st.get("niche", 0))
+            self.probe_cursor = int(st.get("probe_cursor", 0)) % max(1, self.n_shards)
 
         def update(self, params_i, buffers_i, stream: PackedShardStream, probe_bs: int):
-            gains = np.zeros(self.n_shards, dtype=np.float64)
-            ents = np.zeros(self.n_shards, dtype=np.float64)
+            if 0 < self.max_probe_shards < self.n_shards:
+                idxs = [(self.probe_cursor + j) % self.n_shards for j in range(self.max_probe_shards)]
+                self.probe_cursor = (self.probe_cursor + self.max_probe_shards) % self.n_shards
+            else:
+                idxs = list(range(self.n_shards))
             util_np = (
                 np.asarray(jax.device_get(buffers_i.utility), dtype=np.float32).copy()
                 if buffers_i.utility is not None
                 else np.zeros((cfg.d_ff, cfg.skills), dtype=np.float32)
             )
-            for i in range(self.n_shards):
+            for i in idxs:
                 seqs = np.stack([stream._read_one(i) for _ in range(probe_bs)], axis=0)
                 g, e, uvec = _c3_probe_step(
                     params_i, buffers_i,
                     jax.device_put(seqs[:, :-1], batch_shard),
                     jax.device_put(seqs[:, 1:], batch_shard),
                 )
-                gains[i] = max(0.0, float(g))
-                ents[i] = max(0.0, float(e))
+                g_v = max(0.0, float(g))
+                e_v = max(0.0, float(e))
+                self.last_gains[i] = 0.5 * self.last_gains[i] + 0.5 * g_v if self.last_gains[i] > 0 else g_v
+                self.last_ents[i] = 0.5 * self.last_ents[i] + 0.5 * e_v if self.last_ents[i] > 0 else e_v
                 sk = i % cfg.skills
                 util_np[:, sk] = 0.9 * util_np[:, sk] + 0.1 * np.asarray(uvec, dtype=np.float32)
+            gains = self.last_gains
+            ents = self.last_ents
             nli = _niche_lock_index(util_np)
             z_g = (gains - float(np.mean(gains))) / (float(np.std(gains)) + 1e-6)
             z_e = (ents - float(np.mean(ents))) / (float(np.std(ents)) + 1e-6)
@@ -998,12 +1592,21 @@ def main() -> int:
             )
             return new_buffers, {
                 "phase": self.phase,
+                "probed": len(idxs),
                 "nli": round(nli, 4),
                 "min_w": round(float(w.min()), 4),
                 "max_w": round(float(w.max()), 4),
             }
 
-    c3_controller = C3GaleforceShardController(len(train_paths), train_tokens) if scfg["use_c3"] else None
+    c3_controller = (
+        C3GaleforceShardController(
+            len(train_paths),
+            train_tokens,
+            max_probe_shards=args.c3_probe_shards,
+        )
+        if scfg["use_c3"]
+        else None
+    )
     if c3_controller is not None:
         c3_controller.load_state(meta.get("c3"))
         train_stream.set_weights(c3_controller.weights.tolist())
@@ -1026,107 +1629,133 @@ def main() -> int:
     t_win = t_start
     win_tokens = 0
     last_step = start_step
+    last_stream_state = train_stream.state()
     if max_hours is not None:
         deadline_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(time.time() + max_hours * 3600.0))
         print(f"[COST GUARD] max_hours={max_hours:.2f} | hard stop deadline={deadline_str}", flush=True)
 
-    for step in range(start_step + 1, stage_total_steps + 1):
-        xs, ys = [], []
-        for _ in range(grad_accum):
-            xb, yb = train_stream.next_batch(micro_batch)
-            xs.append(xb)
-            ys.append(yb)
-        x_acc = jax.device_put(np.stack(xs, axis=0), accum_shard)
-        y_acc = jax.device_put(np.stack(ys, axis=0), accum_shard)
-        step_idx_arr = jax.device_put(np.int32(step), replicated)
-        params, opt_state, loss = train_step(params, buffers, opt_state, x_acc, y_acc, step_idx_arr)
-        global_tokens += tokens_per_step
-        win_tokens += tokens_per_step
-        last_step = step
-        elapsed_hr = (time.perf_counter() - t_start) / 3600.0
+    prefetcher = None
+    if not args.no_prefetch:
+        prefetcher = AsyncBatchPrefetcher(
+            train_stream,
+            grad_accum=grad_accum,
+            micro_batch=micro_batch,
+            put_fn=lambda arr: jax.device_put(arr, accum_shard),
+            maxsize=2,
+        )
+        prefetcher.start()
 
-        if step == start_step + 1 or step % args.log_every == 0 or step == stage_total_steps:
-            lv = float(loss)
-            assert math.isfinite(lv), f"Non-finite loss at step {step}: {lv}"
-            now = time.perf_counter()
-            tps = win_tokens / max(1e-6, now - t_win)
-            lr_val = float(lr_schedule(step - 1))
-            rec = {
-                "stage": args.stage,
-                "opt_schema": opt_schema,
-                "step": step,
-                "global_tokens": global_tokens,
-                "loss": round(lv, 4),
-                "lr": round(lr_val, 7),
-                "tok_per_s": round(tps, 1),
-                "elapsed_hr": round(elapsed_hr, 3),
-            }
-            print(
-                f"[{args.stage}/{opt_schema}] step={step:6d}/{stage_total_steps} tok={global_tokens/1e9:6.3f}B "
-                f"loss={rec['loss']:.4f} lr={lr_val:.2e} tok/s={rec['tok_per_s']:7.0f} hr={elapsed_hr:5.2f}",
-                flush=True,
-            )
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rec) + "\n")
-            t_win = now
-            win_tokens = 0
+    try:
+        for step in range(start_step + 1, stage_total_steps + 1):
+            if prefetcher is not None:
+                x_acc, y_acc, last_stream_state = prefetcher.next_step_batch()
+            else:
+                xs, ys = [], []
+                for _ in range(grad_accum):
+                    xb, yb = train_stream.next_batch(micro_batch)
+                    xs.append(xb)
+                    ys.append(yb)
+                x_acc = jax.device_put(np.stack(xs, axis=0), accum_shard)
+                y_acc = jax.device_put(np.stack(ys, axis=0), accum_shard)
+                last_stream_state = train_stream.state()
 
-        if step % args.eval_every == 0 or step == stage_total_steps:
-            ev = run_validation(params, buffers)
-            print(f"[EVAL {args.stage} step={step}] {ev}", flush=True)
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"event": "eval", "stage": args.stage, "opt_schema": opt_schema, "step": step, "global_tokens": global_tokens, **ev}) + "\n")
-            if c3_controller is not None and step < stage_total_steps:
-                probe_bs = max(n_devices, min(2, micro_batch))
-                buffers, c3_info = c3_controller.update(params, buffers, train_stream, probe_bs)
-                print(f"[C3-GALEFORCE step={step}] {c3_info}", flush=True)
+            step_idx_arr = jax.device_put(np.int32(step), replicated)
+            params, opt_state, loss = train_step(params, buffers, opt_state, x_acc, y_acc, step_idx_arr)
+            global_tokens += tokens_per_step
+            win_tokens += tokens_per_step
+            last_step = step
+            elapsed_hr = (time.perf_counter() - t_start) / 3600.0
+
+            if step == start_step + 1 or step % args.log_every == 0 or step == stage_total_steps:
+                lv = float(loss)
+                assert math.isfinite(lv), f"Non-finite loss at step {step}: {lv}"
+                now = time.perf_counter()
+                tps = win_tokens / max(1e-6, now - t_win)
+                lr_val = float(lr_schedule(step - 1))
+                rec = {
+                    "stage": args.stage,
+                    "opt_schema": opt_schema,
+                    "step": step,
+                    "global_tokens": global_tokens,
+                    "loss": round(lv, 4),
+                    "lr": round(lr_val, 7),
+                    "tok_per_s": round(tps, 1),
+                    "elapsed_hr": round(elapsed_hr, 3),
+                }
+                print(
+                    f"[{args.stage}/{opt_schema}] step={step:6d}/{stage_total_steps} tok={global_tokens/1e9:6.3f}B "
+                    f"loss={rec['loss']:.4f} lr={lr_val:.2e} tok/s={rec['tok_per_s']:7.0f} hr={elapsed_hr:5.2f}",
+                    flush=True,
+                )
                 with log_path.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"event": "c3", "stage": args.stage, "step": step, **c3_info}) + "\n")
+                    fh.write(json.dumps(rec) + "\n")
+                t_win = now
+                win_tokens = 0
 
-        do_sync = (step % args.sync_every == 0)
-        if step % args.ckpt_every == 0 or do_sync:
+            if step % args.eval_every == 0 or step == stage_total_steps:
+                ev = run_validation(params, buffers)
+                print(f"[EVAL {args.stage} step={step}] {ev}", flush=True)
+                with log_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"event": "eval", "stage": args.stage, "opt_schema": opt_schema, "step": step, "global_tokens": global_tokens, **ev}) + "\n")
+                if c3_controller is not None and step < stage_total_steps:
+                    if prefetcher is not None:
+                        prefetcher.reset_to(last_stream_state)
+                    probe_bs = max(n_devices, min(2, micro_batch))
+                    buffers, c3_info = c3_controller.update(params, buffers, train_stream, probe_bs)
+                    last_stream_state = train_stream.state()
+                    print(f"[C3-GALEFORCE step={step}] {c3_info}", flush=True)
+                    with log_path.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"event": "c3", "stage": args.stage, "step": step, **c3_info}) + "\n")
+                    if prefetcher is not None:
+                        prefetcher.start()
+
+            do_sync = (step % args.sync_every == 0)
+            if step % args.ckpt_every == 0 or do_sync:
+                meta = {
+                    "stage": args.stage,
+                    "opt_schema": opt_schema,
+                    "stage_step": step,
+                    "global_tokens": global_tokens,
+                    "stream": last_stream_state,
+                    "c3": c3_controller.state() if c3_controller is not None else None,
+                }
+                save_checkpoint("ckpt_latest", params, buffers, opt_state, meta, sync=do_sync)
+
+            if step % args.lfbin_every == 0:
+                export_lfbin_snapshot(f"{args.run_id}_{args.stage}_{opt_schema}_step{step}", params, buffers, sync=do_sync)
+
+            hit_budget = max_hours is not None and elapsed_hr >= max_hours
+            if (stop_requested["flag"] or hit_budget) and step < stage_total_steps:
+                reason = stop_requested["reason"] or f"max_hours_{max_hours:.2f}"
+                print(f"\n[GRACEFUL STOP] reason={reason} step={step}/{stage_total_steps}", flush=True)
+                meta = {
+                    "stage": args.stage,
+                    "opt_schema": opt_schema,
+                    "stage_step": step,
+                    "global_tokens": global_tokens,
+                    "stream": last_stream_state,
+                    "c3": c3_controller.state() if c3_controller is not None else None,
+                }
+                save_checkpoint("ckpt_latest", params, buffers, opt_state, meta, sync=True)
+                export_lfbin_snapshot(f"{args.run_id}_{args.stage}_{opt_schema}_stop{step}", params, buffers, sync=True)
+                return 0
+        else:
             meta = {
                 "stage": args.stage,
                 "opt_schema": opt_schema,
-                "stage_step": step,
+                "stage_step": last_step,
                 "global_tokens": global_tokens,
-                "stream": train_stream.state(),
+                "stream": last_stream_state,
                 "c3": c3_controller.state() if c3_controller is not None else None,
             }
-            save_checkpoint("ckpt_latest", params, buffers, opt_state, meta, sync=do_sync)
-
-        if step % args.lfbin_every == 0:
-            export_lfbin_snapshot(f"{args.run_id}_{args.stage}_{opt_schema}_step{step}", params, buffers, sync=do_sync)
-
-        hit_budget = max_hours is not None and elapsed_hr >= max_hours
-        if (stop_requested["flag"] or hit_budget) and step < stage_total_steps:
-            reason = stop_requested["reason"] or f"max_hours_{max_hours:.2f}"
-            print(f"\n[GRACEFUL STOP] reason={reason} step={step}/{stage_total_steps}", flush=True)
-            meta = {
-                "stage": args.stage,
-                "opt_schema": opt_schema,
-                "stage_step": step,
-                "global_tokens": global_tokens,
-                "stream": train_stream.state(),
-                "c3": c3_controller.state() if c3_controller is not None else None,
-            }
+            anchor_tag = f"anchor_{args.stage}_{opt_schema}"
             save_checkpoint("ckpt_latest", params, buffers, opt_state, meta, sync=True)
-            export_lfbin_snapshot(f"{args.run_id}_{args.stage}_{opt_schema}_stop{step}", params, buffers, sync=True)
-            return 0
-    else:
-        meta = {
-            "stage": args.stage,
-            "opt_schema": opt_schema,
-            "stage_step": last_step,
-            "global_tokens": global_tokens,
-            "stream": train_stream.state(),
-            "c3": c3_controller.state() if c3_controller is not None else None,
-        }
-        anchor_tag = f"anchor_{args.stage}_{opt_schema}"
-        save_checkpoint("ckpt_latest", params, buffers, opt_state, meta, sync=True)
-        save_checkpoint(anchor_tag, params, buffers, opt_state, meta, sync=True)
-        export_lfbin_snapshot(f"{args.run_id}_{args.stage}_{opt_schema}_final", params, buffers, sync=True)
-        print(f"\n[STAGE {args.stage} ({opt_schema}) COMPLETE] global_tokens={global_tokens:,} anchor={anchor_tag}", flush=True)
+            save_checkpoint(anchor_tag, params, buffers, opt_state, meta, sync=True)
+            export_lfbin_snapshot(f"{args.run_id}_{args.stage}_{opt_schema}_final", params, buffers, sync=True)
+            print(f"\n[STAGE {args.stage} ({opt_schema}) COMPLETE] global_tokens={global_tokens:,} anchor={anchor_tag}", flush=True)
+    finally:
+        if prefetcher is not None:
+            prefetcher.stop()
 
     return 0
 

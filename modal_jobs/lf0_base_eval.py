@@ -24,6 +24,7 @@ IMAGE = (
         "XLA_PYTHON_CLIENT_PREALLOCATE": "false",
     })
     .add_local_dir(str(ROOT / "src" / "lf0_jax"), remote_path="/app/src/lf0_jax")
+    .add_local_file(str(ROOT / "scripts" / "lf0_reasoning_eval.py"), remote_path="/app/scripts/lf0_reasoning_eval.py")
 )
 
 app = modal.App("loopforge-lf0-base-eval")
@@ -44,6 +45,7 @@ def run_base_eval(
     max_items: int = 500,
     eval_refs: bool = True,
     refs_only: bool = False,
+    reasoning_items: int = 0,
 ) -> dict:
     import gc
     import json
@@ -363,6 +365,17 @@ def run_base_eval(
             },
         }
 
+        if reasoning_items > 0:
+            import sys as _sys
+            if "/app/scripts" not in _sys.path:
+                _sys.path.insert(0, "/app/scripts")
+            from lf0_reasoning_eval import evaluate_lf0_reasoning
+            print(f"Running held-out reasoning eval ({reasoning_items} items, d1..d4)...", flush=True)
+            lf0_results["reasoning_suite"] = evaluate_lf0_reasoning(
+                params, buffers, cfg, lf_tok, max_items=reasoning_items, batch_size=EVAL_BS, seq_pad=384
+            )
+            print(f"[lf0 REASONING] overall={lf0_results['reasoning_suite']['overall']}", flush=True)
+
         del params, buffers, blob
         jax.clear_caches()
         gc.collect()
@@ -515,6 +528,7 @@ def main(
     max_items: int = 500,
     eval_refs: bool = True,
     refs_only: bool = False,
+    reasoning_items: int = 0,
 ):
     run_base_eval.remote(
         run_id=run_id,
@@ -522,4 +536,5 @@ def main(
         max_items=max_items,
         eval_refs=eval_refs,
         refs_only=refs_only,
+        reasoning_items=reasoning_items,
     )

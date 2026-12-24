@@ -202,11 +202,16 @@ def _sdpa_impl() -> str | None:
         return None
     if backend not in _SDPA_IMPL_CACHE:
         kind = str(jax.devices()[0].device_kind).lower() if jax.devices() else ""
-        ampere_plus = any(
+        is_rocm = any(
+            k in kind
+            for k in ("mi300", "mi325", "mi355", "amd", "instinct", "gfx9")
+        )
+        ampere_plus = (not is_rocm) and any(
             k in kind
             for k in (
-                "h100", "h200", "b200", "a100", "a40", "a6000", "a10",
-                "l4", "l40", "rtx 30", "rtx 40", "rtx 50", "ada", "hopper", "blackwell",
+                "h100", "h200", "gh200", "b200", "gb200", "a100", "a40", "a6000",
+                "a30", "a16", "a10", "a2", "l4", "l40", "rtx 30", "rtx 40", "rtx 50",
+                "rtx pro", "ada", "hopper", "blackwell",
             )
         )
         _SDPA_IMPL_CACHE[backend] = "cudnn" if ampere_plus else "xla"
