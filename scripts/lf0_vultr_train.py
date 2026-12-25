@@ -299,6 +299,7 @@ def _build_autotune_candidates(vram_gb: float, backend: str) -> list[tuple[str, 
         ("direct_pd64_full", 64, "full", False, 512),
         ("direct_pd4_none", 4, "none", False, 512),
         ("chunk_pd16_core", 16, "core_only", True, 1024),
+        ("chunk_pd16_none", 16, "none", True, 1024),
         ("chunk_pd32_core", 32, "core_only", True, 1024),
     ]
 
@@ -323,8 +324,8 @@ def _autotune_fits_headroom(
     temp_bytes: int,
     total_bytes: int,
     limit_bytes: int,
-    max_temp_frac: float = 0.72,
-    max_total_frac: float = 0.78,
+    max_temp_frac: float = 0.65,
+    max_total_frac: float = 0.72,
 ) -> bool:
     """Reject candidates whose XLA peak risks BFC fragmentation or OOM during training."""
     if limit_bytes <= 0 or (temp_bytes <= 0 and total_bytes <= 0):
@@ -1344,7 +1345,7 @@ def main() -> int:
         at_key = (
             f"{device_kind}|n={n_devices}|{args.model_size}|{args.optimizer}|T={seq_len}|"
             f"g={args.global_tokens_per_step}|2e={scfg['stochastic_2exit']}|dt={compute_dtype}|"
-            f"memv2|mf={os.environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION', 'def')}"
+            f"memv3|mf={os.environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION', 'def')}"
         )
         loaded_cache = None
         if not args.force_auto_tune and at_cache_path.is_file():

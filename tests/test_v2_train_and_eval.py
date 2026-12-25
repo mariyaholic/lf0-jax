@@ -250,12 +250,12 @@ def test_autotune_memory_headroom_guard_and_mem_fraction():
     vt = _load_mod("lf0_vultr_train_mem", SCRIPTS / "lf0_vultr_train.py")
     gib = 1024 ** 3
 
-    # 49.6 GiB temp on default 0.75 * 79.25 GiB = 59.4 GiB BFC pool must be rejected.
+    # 49.6 GiB temp must be rejected on both default 0.75 (59.4 GiB) and 0.88 (69.7 GiB) BFC pools.
     assert not vt._autotune_fits_headroom(int(49.6 * gib), int(51.0 * gib), int(59.4 * gib))
-    # 35.0 GiB temp / 38.0 GiB total on 59.4 GiB BFC pool must be accepted.
+    assert not vt._autotune_fits_headroom(int(49.6 * gib), int(51.0 * gib), int(69.7 * gib))
+    # 35.0 GiB temp / 38.0 GiB total on 59.4 GiB and 44.0 GiB temp / 48.0 GiB total on 69.7 GiB must pass.
     assert vt._autotune_fits_headroom(int(35.0 * gib), int(38.0 * gib), int(59.4 * gib))
-    # 49.6 GiB temp / 52.0 GiB total on 0.88 * 79.25 GiB = 69.7 GiB BFC pool must be accepted.
-    assert vt._autotune_fits_headroom(int(49.6 * gib), int(52.0 * gib), int(69.7 * gib))
+    assert vt._autotune_fits_headroom(int(44.0 * gib), int(48.0 * gib), int(69.7 * gib))
     # Unavailable memory stats (0/0) fail open so non-reporting backends still run.
     assert vt._autotune_fits_headroom(0, 0, int(59.4 * gib))
     assert vt._autotune_fits_headroom(int(49.6 * gib), int(51.0 * gib), 0)
@@ -284,5 +284,5 @@ def test_autotune_memory_headroom_guard_and_mem_fraction():
 
     for rel in ("scripts/lf0_vultr_train.py", "scripts/lf0_jax_grow1c_muon.ipynb"):
         txt = (ROOT / rel).read_text(encoding="utf-8")
-        for token in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "memory_analysis", "chunk_pd32_core", "memv2"):
+        for token in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "memory_analysis", "chunk_pd16_none", "chunk_pd32_core", "memv3"):
             assert token in txt, f"Missing {token} in {rel}"
