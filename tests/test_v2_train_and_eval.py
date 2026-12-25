@@ -171,6 +171,7 @@ def test_hf_uri_stripping_and_no_em_dash():
         "scripts/lf0_vultr_train.py",
         "scripts/lf0_reasoning_eval.py",
         "modal_jobs/lf0_base_eval.py",
+        "scripts/lf0_standalone_eval.py",
         "scripts/lf0_jax_grow1c_muon.ipynb",
     ):
         fp = ROOT / rel
@@ -286,3 +287,24 @@ def test_autotune_memory_headroom_guard_and_mem_fraction():
         txt = (ROOT / rel).read_text(encoding="utf-8")
         for token in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "memory_analysis", "chunk_pd16_none", "chunk_pd32_core", "memv3"):
             assert token in txt, f"Missing {token} in {rel}"
+
+
+def test_standalone_eval_parity_and_cli_parse():
+    ev = _load_mod("lf0_standalone_eval_t", SCRIPTS / "lf0_standalone_eval.py")
+    assert ev.CANARY_PROMPTS == (
+        "What is the color of the sunset?",
+        "Question: What is the color of the sunset?\nAnswer:",
+    )
+    assert ev._exact_mcnemar_p(0, 0) == 1.0
+    assert ev._exact_mcnemar_p(6, 0) == 0.03125
+    stats = ev._paired_depth_stats([False] * 6 + [True] * 4, [True] * 10, [0.1] * 10, [0.3] * 10, ties_d4=1)
+    assert stats["wrong_to_right"] == 6
+    assert stats["right_to_wrong"] == 0
+    assert stats["net_gain_pp"] == 60.0
+    assert stats["mcnemar_p"] == 0.03125
+    assert stats["margin_gain_d4_minus_d1"] == 0.2
+    assert stats["tie_count_d4"] == 1
+    args = ev.parse_args(["--ckpt-dir", "/tmp/c", "--tokenizer", "/tmp/t.json", "--out-json", "/tmp/o.json"])
+    assert args.max_items == 500
+    assert args.reasoning_items == 2000
+    assert args.dtype == "bfloat16"
