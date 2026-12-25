@@ -42,6 +42,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 DEFAULT_HF_REPO = "ayamarsh/lf0-v2-corpus"
+DEFAULT_HF_CKPT_REPO = "ayamarsh/lf0-1c-checkpoints"
 
 MODEL_SPECS = {
     "1C": {"d_model": 768, "d_ff": 2304, "heads": 12, "default_seed": "anchor_grow1c_768_step0"},
@@ -353,6 +354,67 @@ def _modal_put(volume: str, local_path: Path, remote_path: str) -> None:
     raise RuntimeError(f"modal volume put failed after 3 attempts: {remote_path}")
 
 
+def _hf_ckpt_get(repo_id: str, repo_rel: str, dst: Path, hf_token: str | None, check: bool = True) -> bool:
+    if not hf_token:
+        if check:
+            raise RuntimeError(f"HF_TOKEN required to pull {repo_id}:{repo_rel}")
+        return False
+    from huggingface_hub import hf_hub_download
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for attempt in range(1, 4):
+        try:
+            got = Path(
+                hf_hub_download(
+                    repo_id=repo_id,
+                    repo_type="model",
+                    filename=repo_rel,
+                    token=hf_token,
+                    force_download=True,
+                )
+            )
+            if got.resolve() != dst.resolve():
+                shutil.copy2(got, dst)
+            return True
+        except Exception as exc:
+            low = f"{type(exc).__name__} {exc}".lower()
+            if not check and attempt == 1 and any(s in low for s in ("entrynotfound", "404", "not found")):
+                return False
+            if attempt == 3:
+                if check:
+                    raise
+                print(f"[HF WARN] get failed for {repo_rel}: {exc}", flush=True)
+                return False
+            time.sleep(2 * attempt)
+    return False
+
+
+def _hf_ckpt_commit(
+    repo_id: str,
+    file_pairs: list[tuple[Path, str]],
+    commit_message: str,
+    hf_token: str | None,
+) -> None:
+    if not hf_token:
+        return
+    from huggingface_hub import CommitOperationAdd, HfApi
+
+    valid_pairs = [(lp, rp) for lp, rp in file_pairs if lp.is_file()]
+    if not valid_pairs:
+        return
+    api = HfApi(token=hf_token)
+    ops = [CommitOperationAdd(path_in_repo=rp, path_or_fileobj=str(lp)) for lp, rp in valid_pairs]
+    for attempt in range(1, 4):
+        try:
+            api.create_commit(repo_id=repo_id, repo_type="model", operations=ops, commit_message=commit_message)
+            return
+        except Exception as exc:
+            print(f"[HF WARN] commit attempt {attempt} failed: {str(exc)[:240]}", flush=True)
+            if attempt == 3:
+                raise
+            time.sleep(4 * attempt)
+
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_bytes(data)
@@ -402,6 +464,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--stage", choices=tuple(STAGE_PRESETS.keys()), default="grow1c_pilot")
     p.add_argument("--corpus", choices=("v1", "v2_plateau", "v2_decay", "v2", "v1+v2"), default=None)
     p.add_argument("--hf-repo", type=str, default=DEFAULT_HF_REPO)
+    p.add_argument("--hf-ckpt-repo", type=str, default=DEFAULT_HF_CKPT_REPO)
+    p.add_argument("--no-hf-sync", action="store_true")
     p.add_argument("--corpus-source", choices=("auto", "hf", "modal", "local"), default="auto")
     p.add_argument("--verify-sha256", action="store_true")
     p.add_argument("--hf-workers", type=int, default=6)
@@ -432,7 +496,8 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--max-hours", type=float, default=None)
     p.add_argument("--budget-usd", type=float, default=None)
     p.add_argument("--hourly-rate", type=float, default=None)
-    p.add_argument("--no-modal-sync", action="store_true")
+    p.add_argument("--modal-sync", dest="no_modal_sync", action="store_false", default=True)
+    p.add_argument("--no-modal-sync", dest="no_modal_sync", action="store_true")
     p.add_argument("--check-only", action="store_true")
     return p.parse_args()
 
@@ -456,6 +521,8 @@ def _run_check_only(args: argparse.Namespace) -> int:
         "stage": args.stage,
         "corpus": scfg["corpus"],
         "hf_repo": args.hf_repo,
+        "hf_ckpt_repo": args.hf_ckpt_repo,
+        "hf_sync": not args.no_hf_sync,
         "corpus_source": args.corpus_source,
         "stratified_decay": scfg["stratified_decay"],
         "use_c3": scfg["use_c3"],
@@ -778,6 +845,7 @@ def _pull_corpus(
     volume: str,
     no_sync: bool,
     hf_repo: str = DEFAULT_HF_REPO,
+    hf_ckpt_repo: str = DEFAULT_HF_CKPT_REPO,
     corpus_source: str = "auto",
     verify_sha256: bool = False,
     hf_workers: int = 6,
@@ -785,11 +853,14 @@ def _pull_corpus(
     v1_dir = data_root / "v1"
     vocab_size: int | None = None
     val_paths: list[Path] = []
+    hf_tok = _get_hf_token() if corpus_source in {"auto", "hf"} else None
 
-    # Try canonical v1 val shards first for apples-to-apples comparisons against 52.6M anchor.
+    # Try canonical v1 val shards from HF checkpoint repo first, then Modal fallback.
     v1_man_path = v1_dir / "manifest.json"
     can_try_modal = (not no_sync) and corpus_source != "local" and _has_modal_creds()
-    if corpus_mode in {"v1", "v1+v2"} or v1_man_path.is_file() or can_try_modal:
+    if corpus_mode in {"v1", "v1+v2"} or v1_man_path.is_file() or hf_tok or can_try_modal:
+        if not v1_man_path.is_file() and hf_tok:
+            _hf_ckpt_get(hf_ckpt_repo, "assets/v1/manifest.json", v1_man_path, hf_tok, check=False)
         if not v1_man_path.is_file() and can_try_modal:
             _modal_get(volume, "/lf0_data/v1/manifest.json", v1_dir, check=(corpus_mode in {"v1", "v1+v2"}))
         if v1_man_path.is_file():
@@ -801,6 +872,8 @@ def _pull_corpus(
             ]
             for rel in val_rels:
                 dst = v1_dir / rel
+                if not dst.is_file() and hf_tok:
+                    _hf_ckpt_get(hf_ckpt_repo, f"assets/v1/{rel}", dst, hf_tok, check=False)
                 if not dst.is_file() and can_try_modal:
                     print(f"Pulling v1 val shard {rel}...", flush=True)
                     _modal_get(volume, f"/lf0_data/v1/{rel}", dst.parent, check=True)
@@ -1037,10 +1110,14 @@ def main() -> int:
         args.modal_volume,
         args.no_modal_sync,
         hf_repo=args.hf_repo,
+        hf_ckpt_repo=args.hf_ckpt_repo,
         corpus_source=args.corpus_source,
         verify_sha256=args.verify_sha256,
         hf_workers=args.hf_workers,
     )
+    hf_token_ckpt = _get_hf_token()
+    hf_sync_enabled = (not args.no_hf_sync) and bool(hf_token_ckpt)
+    hf_exp_prefix = f"{args.run_id}/{exp_name}"
 
     def make_model_cfg(remat_mode: str | bool, spec: dict = mspec) -> ModelConfig:
         return ModelConfig(
@@ -1081,9 +1158,19 @@ def main() -> int:
         _atomic_write_bytes(cdir / "state.pkl", pickle.dumps(blob))
         _atomic_write_bytes(cdir / "meta.json", json.dumps(meta_d, indent=2).encode("utf-8"))
         print(f"[CKPT saved] {cdir} (step={meta_d['stage_step']}, tok={meta_d['global_tokens']:,})", flush=True)
-        if sync:
-            _sync_dir_to_modal(cdir, f"{remote_exp_dir}/{tag}")
-            _sync_file_to_modal(out_dir / "train_log.jsonl", f"{remote_exp_dir}/train_log.jsonl")
+        if sync and hf_sync_enabled:
+            pairs = [(cdir / fn, f"{hf_exp_prefix}/{tag}/{fn}") for fn in ("meta.json", "state.pkl", "migration.json") if (cdir / fn).is_file()]
+            tl = out_dir / "train_log.jsonl"
+            if tl.is_file():
+                pairs.append((tl, f"{hf_exp_prefix}/train_log.jsonl"))
+            _hf_ckpt_commit(args.hf_ckpt_repo, pairs, f"{args.stage} {opt_schema} {tag} step={meta_d['stage_step']}", hf_token_ckpt)
+            print(f"[HF SYNC] Pushed {tag} -> {args.hf_ckpt_repo}:{hf_exp_prefix}/{tag}", flush=True)
+        if sync and not args.no_modal_sync:
+            try:
+                _sync_dir_to_modal(cdir, f"{remote_exp_dir}/{tag}")
+                _sync_file_to_modal(out_dir / "train_log.jsonl", f"{remote_exp_dir}/train_log.jsonl")
+            except Exception as exc:
+                print(f"[MODAL SYNC WARN] Non-fatal modal push failure for {tag}: {str(exc)[:200]}", flush=True)
         return cdir
 
     def export_lfbin_snapshot(name: str, params, buffers, sync: bool = False) -> Path:
@@ -1093,12 +1180,44 @@ def main() -> int:
         write_lfbin(tmp_path, sd, make_model_cfg("full"), quant_mode="f16")
         os.replace(tmp_path, out_path)
         print(f"[LFBIN exported] {out_path.name} ({out_path.stat().st_size / (1024*1024):.1f} MiB)", flush=True)
-        if sync:
-            _sync_file_to_modal(out_path, f"{remote_exp_dir}/{out_path.name}")
+        if sync and hf_sync_enabled:
+            _hf_ckpt_commit(args.hf_ckpt_repo, [(out_path, f"{hf_exp_prefix}/{out_path.name}")], f"lfbin {out_path.name}", hf_token_ckpt)
+            print(f"[HF SYNC] Pushed {out_path.name} -> {args.hf_ckpt_repo}:{hf_exp_prefix}/{out_path.name}", flush=True)
+        if sync and not args.no_modal_sync:
+            try:
+                _sync_file_to_modal(out_path, f"{remote_exp_dir}/{out_path.name}")
+            except Exception as exc:
+                print(f"[MODAL SYNC WARN] Non-fatal modal push failure for {out_path.name}: {str(exc)[:200]}", flush=True)
         return out_path
 
-    # --- Load checkpoint or seed (or run in-place 1C -> 1A growth) ---
+    # --- Load checkpoint or seed (two-way HF Hub handoff + optional Modal fallback) ---
     latest_dir = out_dir / "ckpt_latest"
+    local_step = -1
+    if (latest_dir / "state.pkl").is_file() and (latest_dir / "meta.json").is_file():
+        try:
+            lm = json.loads((latest_dir / "meta.json").read_text(encoding="utf-8"))
+            if lm.get("stage") == args.stage and lm.get("opt_schema") == opt_schema:
+                local_step = int(lm.get("stage_step", -1))
+        except Exception:
+            local_step = -1
+    if hf_sync_enabled:
+        hf_probe = out_dir / "_hf_probe"
+        if hf_probe.exists():
+            shutil.rmtree(hf_probe)
+        if _hf_ckpt_get(args.hf_ckpt_repo, f"{hf_exp_prefix}/ckpt_latest/meta.json", hf_probe / "meta.json", hf_token_ckpt, check=False):
+            try:
+                rm = json.loads((hf_probe / "meta.json").read_text(encoding="utf-8"))
+                remote_step = int(rm.get("stage_step", -1))
+                if rm.get("stage") == args.stage and rm.get("opt_schema") == opt_schema and remote_step > local_step:
+                    print(f"[HF HANDOFF] Remote step={remote_step} > local step={local_step}; pulling ckpt_latest...", flush=True)
+                    _hf_ckpt_get(args.hf_ckpt_repo, f"{hf_exp_prefix}/ckpt_latest/state.pkl", latest_dir / "state.pkl", hf_token_ckpt, check=True)
+                    _hf_ckpt_get(args.hf_ckpt_repo, f"{hf_exp_prefix}/ckpt_latest/meta.json", latest_dir / "meta.json", hf_token_ckpt, check=True)
+                    _hf_ckpt_get(args.hf_ckpt_repo, f"{hf_exp_prefix}/train_log.jsonl", out_dir / "train_log.jsonl", hf_token_ckpt, check=False)
+                    local_step = remote_step
+            except Exception as exc:
+                print(f"[HF WARN] Could not parse HF probe meta.json: {exc}", flush=True)
+        if hf_probe.exists():
+            shutil.rmtree(hf_probe)
     if not (latest_dir / "state.pkl").is_file() and not args.no_modal_sync and _has_modal_creds():
         found = _modal_get(args.modal_volume, f"{remote_exp_dir}/ckpt_latest/state.pkl", latest_dir, check=False)
         if found:

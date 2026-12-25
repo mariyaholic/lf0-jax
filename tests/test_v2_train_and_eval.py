@@ -308,3 +308,33 @@ def test_standalone_eval_parity_and_cli_parse():
     assert args.max_items == 500
     assert args.reasoning_items == 2000
     assert args.dtype == "bfloat16"
+
+
+def test_hf_ckpt_sync_wired_in_trainer_and_notebook():
+    import json
+    import subprocess
+
+    vt = _load_mod("lf0_vultr_train_hf_ckpt", SCRIPTS / "lf0_vultr_train.py")
+    assert vt.DEFAULT_HF_CKPT_REPO == "ayamarsh/lf0-1c-checkpoints"
+    assert callable(vt._hf_ckpt_get)
+    assert callable(vt._hf_ckpt_commit)
+
+    for rel in ("scripts/lf0_vultr_train.py", "scripts/lf0_jax_grow1c_muon.ipynb"):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        for token in ("ayamarsh/lf0-1c-checkpoints", "CommitOperationAdd", "force_download=True"):
+            assert token in txt, f"Missing {token} in {rel}"
+
+    nb_txt = (SCRIPTS / "lf0_jax_grow1c_muon.ipynb").read_text(encoding="utf-8")
+    assert "SYNC_MODAL = False" in nb_txt
+    assert "SYNC_HF = True" in nb_txt
+
+    res = subprocess.run(
+        [sys.executable, str(SCRIPTS / "lf0_vultr_train.py"), "--check-only", "--stage", "grow1c_train"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    summary = json.loads(res.stdout)
+    assert summary["hf_ckpt_repo"] == "ayamarsh/lf0-1c-checkpoints"
+    assert summary["hf_sync"] is True
+    assert summary["modal_sync"] is False
