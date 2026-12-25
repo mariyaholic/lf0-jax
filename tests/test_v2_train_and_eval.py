@@ -244,3 +244,45 @@ def test_c3_state_ema_persistence_and_legacy_compat():
         c4 = cls(4, shard_tokens=toks, max_probe_shards=2)
         c4.load_state(mismatched)
         assert np.allclose(c4.last_gains, 0.0) and np.allclose(c4.last_ents, 0.0)
+
+
+def test_autotune_memory_headroom_guard_and_mem_fraction():
+    vt = _load_mod("lf0_vultr_train_mem", SCRIPTS / "lf0_vultr_train.py")
+    gib = 1024 ** 3
+
+    # 49.6 GiB temp on default 0.75 * 79.25 GiB = 59.4 GiB BFC pool must be rejected.
+    assert not vt._autotune_fits_headroom(int(49.6 * gib), int(51.0 * gib), int(59.4 * gib))
+    # 35.0 GiB temp / 38.0 GiB total on 59.4 GiB BFC pool must be accepted.
+    assert vt._autotune_fits_headroom(int(35.0 * gib), int(38.0 * gib), int(59.4 * gib))
+    # 49.6 GiB temp / 52.0 GiB total on 0.88 * 79.25 GiB = 69.7 GiB BFC pool must be accepted.
+    assert vt._autotune_fits_headroom(int(49.6 * gib), int(52.0 * gib), int(69.7 * gib))
+    # Unavailable memory stats (0/0) fail open so non-reporting backends still run.
+    assert vt._autotune_fits_headroom(0, 0, int(59.4 * gib))
+    assert vt._autotune_fits_headroom(int(49.6 * gib), int(51.0 * gib), 0)
+
+    class _FakeMem:
+        temp_size_in_bytes = 100
+        argument_size_in_bytes = 40
+        output_size_in_bytes = 20
+        alias_size_in_bytes = 10
+
+    class _FakeCompiledOk:
+        def memory_analysis(self):
+            return _FakeMem()
+
+    class _FakeCompiledNone:
+        def memory_analysis(self):
+            return None
+
+    class _FakeCompiledErr:
+        def memory_analysis(self):
+            raise RuntimeError("unsupported")
+
+    assert vt._estimate_compiled_bytes(_FakeCompiledOk()) == (100, 150)
+    assert vt._estimate_compiled_bytes(_FakeCompiledNone()) == (0, 0)
+    assert vt._estimate_compiled_bytes(_FakeCompiledErr()) == (0, 0)
+
+    for rel in ("scripts/lf0_vultr_train.py", "scripts/lf0_jax_grow1c_muon.ipynb"):
+        txt = (ROOT / rel).read_text(encoding="utf-8")
+        for token in ("XLA_PYTHON_CLIENT_MEM_FRACTION", "memory_analysis", "chunk_pd32_core", "memv2"):
+            assert token in txt, f"Missing {token} in {rel}"

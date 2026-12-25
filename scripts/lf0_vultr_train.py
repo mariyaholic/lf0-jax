@@ -179,6 +179,7 @@ def _configure_xla_env(work_dir: Path) -> None:
     added = [flag for flag in _NVIDIA_XLA_FLAGS if flag.split("=", 1)[0] not in existing_keys]
     if added:
         os.environ["XLA_FLAGS"] = " ".join(existing + added).strip()
+    os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.88")
     cache_dir = work_dir / "jax_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -298,7 +299,37 @@ def _build_autotune_candidates(vram_gb: float, backend: str) -> list[tuple[str, 
         ("direct_pd64_full", 64, "full", False, 512),
         ("direct_pd4_none", 4, "none", False, 512),
         ("chunk_pd16_core", 16, "core_only", True, 1024),
+        ("chunk_pd32_core", 32, "core_only", True, 1024),
     ]
+
+
+def _estimate_compiled_bytes(compiled_fn) -> tuple[int, int]:
+    """Return (temp_bytes, total_bytes) from XLA memory_analysis, or (0, 0) if unavailable."""
+    try:
+        ma = compiled_fn.memory_analysis()
+    except Exception:
+        return 0, 0
+    if ma is None:
+        return 0, 0
+    temp_b = int(getattr(ma, "temp_size_in_bytes", 0) or 0)
+    arg_b = int(getattr(ma, "argument_size_in_bytes", 0) or 0)
+    out_b = int(getattr(ma, "output_size_in_bytes", 0) or 0)
+    alias_b = int(getattr(ma, "alias_size_in_bytes", 0) or 0)
+    total_b = max(temp_b, temp_b + arg_b + out_b - alias_b)
+    return temp_b, total_b
+
+
+def _autotune_fits_headroom(
+    temp_bytes: int,
+    total_bytes: int,
+    limit_bytes: int,
+    max_temp_frac: float = 0.72,
+    max_total_frac: float = 0.78,
+) -> bool:
+    """Reject candidates whose XLA peak risks BFC fragmentation or OOM during training."""
+    if limit_bytes <= 0 or (temp_bytes <= 0 and total_bytes <= 0):
+        return True
+    return (temp_bytes <= limit_bytes * max_temp_frac) and (total_bytes <= limit_bytes * max_total_frac)
 
 
 def _modal_get(volume: str, remote_path: str, local_dir: Path, check: bool = True) -> bool:
@@ -1312,7 +1343,8 @@ def main() -> int:
         at_cache_path = out_dir / "autotune_cache.json"
         at_key = (
             f"{device_kind}|n={n_devices}|{args.model_size}|{args.optimizer}|T={seq_len}|"
-            f"g={args.global_tokens_per_step}|2e={scfg['stochastic_2exit']}|dt={compute_dtype}"
+            f"g={args.global_tokens_per_step}|2e={scfg['stochastic_2exit']}|dt={compute_dtype}|"
+            f"memv2|mf={os.environ.get('XLA_PYTHON_CLIENT_MEM_FRACTION', 'def')}"
         )
         loaded_cache = None
         if not args.force_auto_tune and at_cache_path.is_file():
@@ -1345,11 +1377,20 @@ def main() -> int:
             best_at = None
             sweep_rows = []
             step_idx_d = jax.device_put(np.int32(0), replicated)
+            bfc_limit_bytes = int(vram_gb * (1024 ** 3))
+            if devices:
+                try:
+                    _st = devices[0].memory_stats()
+                    if isinstance(_st, dict) and _st.get("bytes_limit", 0) > 0:
+                        bfc_limit_bytes = int(_st["bytes_limit"])
+                except Exception:
+                    pass
             for name, pd_c, remat_c, use_ch_c, cs_c in candidates:
                 mb_c = pd_c * n_devices
                 if mb_c > total_seqs or total_seqs % mb_c != 0:
                     continue
                 ga_c = total_seqs // mb_c
+                compiled_c = None
                 try:
                     cfg_c = make_model_cfg(remat_c)
                     step_c = make_train_step(cfg_c, use_ch_c, cs_c)
@@ -1358,21 +1399,39 @@ def main() -> int:
                     d_opt = _replicate(tx.init(d_params))
                     d_xa = jax.device_put(np.random.randint(0, vocab_size, (ga_c, mb_c, seq_len), dtype=np.int32), accum_shard)
                     d_ya = jax.device_put(np.random.randint(0, vocab_size, (ga_c, mb_c, seq_len), dtype=np.int32), accum_shard)
-                    d_params, d_opt, d_loss = step_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
+                    compiled_c = step_c.lower(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d).compile()
+                    temp_b, total_b = _estimate_compiled_bytes(compiled_c)
+                    if not _autotune_fits_headroom(temp_b, total_b, bfc_limit_bytes):
+                        print(
+                            f"[AUTOTUNE] {name:16s} | SKIP: XLA peak {temp_b/(1024**3):.1f}GiB temp / "
+                            f"{total_b/(1024**3):.1f}GiB tot > safe cap of {bfc_limit_bytes/(1024**3):.1f}GiB BFC",
+                            flush=True,
+                        )
+                        del d_params, d_buffers, d_opt, d_xa, d_ya, step_c, compiled_c
+                        gc.collect()
+                        jax.clear_caches()
+                        continue
+                    d_params, d_opt, d_loss = compiled_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
                     d_loss.block_until_ready()
                     t0_a = time.perf_counter()
-                    d_params, d_opt, d_loss = step_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
+                    d_params, d_opt, d_loss = compiled_c(d_params, d_buffers, d_opt, d_xa, d_ya, step_idx_d)
                     d_loss.block_until_ready()
                     dt = time.perf_counter() - t0_a
                     tps = (ga_c * mb_c * seq_len) / max(1e-6, dt)
                     lv = float(d_loss)
-                    print(f"[AUTOTUNE] {name:16s} | pd={pd_c:2d} ga={ga_c:2d} cs={cs_c:4d} | {dt:5.2f}s | {tps:8.0f} tok/s | loss={lv:.3f}", flush=True)
-                    sweep_rows.append({"name": name, "pd": pd_c, "ga": ga_c, "remat": remat_c, "chunked": use_ch_c, "cs": cs_c, "dt": round(dt, 4), "tok_per_s": round(tps, 1), "loss": round(lv, 4)})
+                    print(
+                        f"[AUTOTUNE] {name:16s} | pd={pd_c:2d} ga={ga_c:2d} cs={cs_c:4d} | "
+                        f"mem={temp_b/(1024**3):.1f}GiB | {dt:5.2f}s | {tps:8.0f} tok/s | loss={lv:.3f}",
+                        flush=True,
+                    )
+                    sweep_rows.append({"name": name, "pd": pd_c, "ga": ga_c, "remat": remat_c, "chunked": use_ch_c, "cs": cs_c, "temp_gib": round(temp_b / (1024 ** 3), 2), "dt": round(dt, 4), "tok_per_s": round(tps, 1), "loss": round(lv, 4)})
                     if math.isfinite(lv) and (best_at is None or tps > best_at[0]):
                         best_at = (tps, name, pd_c, mb_c, ga_c, remat_c, use_ch_c, cs_c)
-                    del d_params, d_buffers, d_opt, d_xa, d_ya, d_loss, step_c
+                    del d_params, d_buffers, d_opt, d_xa, d_ya, d_loss, step_c, compiled_c
                 except Exception as exc:
                     print(f"[AUTOTUNE] {name:16s} | SKIP: {str(exc).splitlines()[0][:100]}", flush=True)
+                    if compiled_c is not None:
+                        del compiled_c
                 gc.collect()
                 jax.clear_caches()
             if best_at is not None:
